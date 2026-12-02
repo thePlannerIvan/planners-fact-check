@@ -1,84 +1,66 @@
-# 架构：module、缝、调用姿势
+# 架构：module、缝、四条轻护栏
 
 给**改它的人**读。
 
 ## 目的与全景
 
 ```text
-成品 ─┐
-      ├─→ 枚举核对地图（脚本）─→ 模型/子代理在独立上下文里对照 ─→ fact-audit.json ─→ 交付门
-来源索引 ┘                                                        ↑
-                                                          盲区从来源索引抄过来
+来源材料 ──source-index.mjs (init/register/blind-spot/stamp)──> source-index.json (2.1.0)
+                                                                     │
+成品 ──> enumerate-surface.mjs --source-index ──> surface.json       │
+            (surface_sha256 + unmatched_in_sources)                  │
+                                  │                                  ↓
+                                  └──> 独立核查子代理（干净上下文）──> fact-audit.json (1.1.0)
+                                                                          │
+                                                                          ↓
+                                                       validate-fact-audit.mjs --gate
 ```
 
-它只回答两件事：**成品相对来源漂移了吗**、**加工时算错写错了吗**。
+本模块把原 `planners-source-index` 与 `planners-fact-check` 合为 `00-system/planners-fact-check` 单一深模块：统一管理「来源登记与覆盖盲区」和「事实核查与四条轻确定性护栏」。
+
+**防造假独立性原则**：独立性来自运行时启动不带作者推理、预期答案或暗示的独立子代理上下文，而非把来源台账与核查器拆在两个不同目录。
 
 ## 模块表
 
 | module | 它是什么 | 拥有什么（唯一主人） | 接口 | 不做什么 |
 |---|---|---|---|---|
-| `SKILL.md` | 触发面与流程 | 独立核查、同项目核查员复用与续检、事实分类、结果处理 | 模型入口 | 不复述契约字段 |
-| `contracts/fact-audit.schema.json` | 产出契约**权威** | 疑点清单的字段、枚举、必填 | 被校验器读；被调用方引用 | 不是文档；不解释怎么裁定 |
-| `scripts/enumerate-surface.mjs` | 枚举核对地图 | 「成品里哪些东西会被读者当事实」的**机械提取**：数字（含中文数字与成数）、引号原话、语气强度词；行首序号不算事实 | CLI `<成品> [--out] [--text]` | **不做判断**：不说哪条成立、不说该不该核 |
-| `scripts/validate-fact-audit.mjs` | **唯一校验器 + 交付门** | 结构校验、成品是否在核查后被改过、盲区是否原样抄过来、`--gate` 的三条门规则 | CLI `<audit.json> [--gate] [--text]` | 不判断裁定对不对（那是人的事）；不自己找疑点 |
-| `evals/run.mjs` | 判据的可执行形态 | 回归：枚举不漏、序号不算事实、交付门、一致性与盲区。**条数由 runner 自己数并打印，本文件不复述数字** | `node evals/run.mjs` | 不是规格来源；**验不了语义那一半**（有没有真抓到漂移） |
-| `GOTCHAS.md` | 候选经验 | 现象／原因／行为修正／证据／状态 + 属于哪个 module | 人读 | 不存过程日志 |
+| `SKILL.md` | 触发面与工作流 | 台账写入规范、独立核查派单/续检纪律、四条护栏执行顺序 | 模型入口 | 不复述 Schema 字段清单 |
+| `contracts/source-index.schema.json` | 来源台账契约**权威** | `source-index/2.1.0`（兼容 `2.0.0`）字段、枚举、`provenance` 与盲区约束 | 被校验器与写入 CLI 读取 | 不解释业务分析方法 |
+| `contracts/fact-audit.schema.json` | 事实核查契约**权威** | `fact-audit/1.1.0`（兼容 `1.0.0` 过渡）字段、`surface` 绑定、`check` 算式与裁定枚举 | 被校验器读；被上游引用 | 不解释怎么写文案 |
+| `scripts/lib/schema-validate.mjs` | 共享 Schema 校验核 | 唯一的 `validateSchema()` 实现（`const`/`enum`/`integer`/`minimum`/`additionalProperties`） | 被两大校验器共用 | 不做跨文件语义逻辑 |
+| `scripts/lib/json-hash.mjs` | 规范化哈希助手 | `canonical()`、`sha256`、`computeIndexSha256()` | 被 CLI / 枚举器 / 校验器共用 | 无状态工具 |
+| `scripts/lib/derived-calc.mjs` | 安全算式复算器 | 零 `eval` 递归下降解析器、`ratio|pct|growth|diff|sum|product` 复算与容差比较 | 被 `validate-fact-audit` 调用 | 不执行任意 JS 语句 |
+| `scripts/source-index.mjs` | 唯一台账写入 CLI | `init` / `register` / `blind-spot` / `stamp` / `validate`；禁写非法 `provenance`、`unread` 跳读盘 | CLI 入口 | 不做正文事实核查 |
+| `scripts/validate-source-index.mjs` | 来源台账校验器 | Schema 校验 + 原文件/派生层哈希、覆盖闸门、盲区交叉、`provenance`、`index_sha256` | CLI + `validateSourceIndexDoc()` | 不静默修改原文件 |
+| `scripts/enumerate-surface.mjs` | 预扫枚举器（护栏 1+2） | 提取数字（含 ±24 窗口 `CJK_NUM`）/原话/强度词、生成 `surface_sha256`、`--source-index` 抓 `unmatched_in_sources` | CLI `<成品> [--source-index] [--out] [--text]` | 不做语义裁定 |
+| `scripts/validate-fact-audit.mjs` | 核查校验与交付门（护栏 1–4） | 绑定成品/预扫/台账哈希、孤儿数字强制交待、衍生算式复算、`--gate` 硬拦 `confirmed`/`no_source`/`summary` | CLI `<audit.json> [--gate] [--surface] [--strict] [--text]` | 不替代独立语义回源 |
+| `evals/run.mjs` | 回归总入口 | 串联 `fact-check` 基线、`evals/source-index.mjs`（24 项来源回归）、`evals/source-index-cli.mjs` 与 `evals/guardrails.mjs` | `node evals/run.mjs` | 不代替人工抽查语义漂移 |
+| `GOTCHAS.md` | 候选经验 | 现象／原因／行为修正／证据／状态 | 人读 | 不存过程日志 |
 
-## 缝
+## 缝与消费边界
 
 | 缝 | 谁交给谁 | 内容 |
 |---|---|---|
-| 上游 → 本模块（**输入**） | 调用方 Skill → 本模块 | ① 成品路径 ② 一份 `source-index/2.0.0` ③ 输出位置。**不给作者的推理过程**（见下） |
-| 本模块 → 下游（**输出**） | 本模块 → 调用方 / 报告 / 审阅 | `fact-audit.json`：疑点清单 + 盲区 + 成品哈希 |
-| 与 `planners-source-index` 的边界 | 来源索引 → 本模块 | 来源索引管「有哪些来源、原文在哪、哪些没读到」；**派生关系（一条结论由哪几条来源算出）留在本层**，不上移 |
-| 与 claim 审计的边界 | `planners-quali-box` 的 `claim-ledger` ↔ 本模块 | claim 审计问「解释是否成立」；事实核查问「展示出来的东西是否属实」。**两份 SKILL.md 各写一句，不许互相冒充** |
-| 与审阅内核的边界 | 本模块 ↔ `planners-review-core`（B8） | 本模块只**写文件**；要不要把疑点送给人逐条裁定，是审阅面的事 |
+| 来源写入接口 | `quali` / `quanti` / `proposal` / `bypage` / `video-manager` → 本模块 | 调用 `scripts/source-index.mjs` 写入并 `--stamp` `source-index/2.1.0` |
+| 核查输入 | 调用方 → 独立核查子代理 | 仅提供：本 Skill 路径、成品绝对路径、`source-index.json` 绝对路径、输出路径 |
+| 核查输出 | 独立核查子代理 → 调用方 / `ppt-hell` | 通过 `--gate` 的 `fact-audit.json`（`fact-audit/1.1.0`，过渡期兼容 `1.0.0`） |
+| 与 claim 审计边界 | `planners-quali-box` `claim-ledger` ↔ 本模块 | claim 审计问“解释是否成立”；事实核查问“展示出的数字/引文/口径是否属实” |
+| 与审阅内核边界 | 本模块 ↔ `planners-review-core` | 本模块只管台账、核查产物与 `--gate` 放行；页面呈现与批注流转归审阅面 |
 
-## 调用姿势（上游 Skill 照这个派单）
+## 四条轻确定性护栏的定位（与语义复核分工）
 
-```text
-父 Skill：做完成品后，按 SKILL.md「调用与续检」复用独立核查员，给它四样东西 ——
-  ① 本 Skill 的 SKILL.md 路径
-  ② 成品路径
-  ③ 来源索引路径
-  ④ 输出路径（work/fact-audit.json）
-不给：预期答案、作者的设计意图、任何"这里应该没问题"的暗示。
+1. **护栏 1（预扫绑定）**：防止核查跳过 `enumerate-surface` 或用旧版清单冒充当前稿。
+2. **护栏 2（孤儿数字强制交待）**：用千分位归一词法比对抓出在所有可读来源全文里零次出现的数字，强迫核查员在 `suspects[]` 显式写明是 `derived`/`planned`/`non_factual` 还是 `confirmed`，消灭漏看；不复活千行跨文件重正则对齐引擎，避免高误报。
+3. **护栏 3（脚本复算 `derived`）**：只信安全递归下降解析器与确定性公式结果，不轻信模型口头自称 `agrees: true`。
+4. **护栏 4（真 `--gate` 与来源上限）**：把 `--gate` 从“只告警”变为真交付阻断——缺失 `index_sha256`、不存在的 `evidence.source_id`、把 `provenance: "summary"` 当证据、或残留 `confirmed` / `no_source` 均返回非零退出码。
 
-子代理：enumerate → 整段回源对照/复算 → 写 fact-audit → 跑 --gate → 回报校验结果、当前成品路径及待改/待裁定项
-父 Skill：读取错误与裁定，confirmed/no_source 先处理；改完让原核查员续检同一稿和同一结果文件
-```
+**枚举器永远指不到的东西**（删分母、丢失限定条件、选择性引用）仍由独立上下文核查员整段回读来源原文兜底。
 
-**为什么必须独立上下文**：模型自查等于没查（quanti 0.3.0 已经栽过一次：代理诚实地把一段自述填进 `user_confirmation.verbatim`，而机器只检查了「非空」）。这道检查唯一的强制力就来自「跑它的人没看过作者的推理」。
+## 兼容过渡说明
 
-## 同一件事的两个决定点（不是两个真相源）
+`fact-audit/1.0.0` 仍可在未带 `--strict` 时作过渡兼容（输出 `legacy_fact_audit_contract` 警告，保留 `1.0.0` 校验行为），供 `planners-bypage` 等上游在迁移票（#11）完成前平稳运行；新核查一律产出 `fact-audit/1.1.0`。
 
-- **字面候选** 由脚本枚举，遗漏限定等非字面漂移由独立核查员整段回源发现；
-- **疑点的"成不成立"** 由模型/子代理裁定 —— 语义判断，脚本不碰。
+## 退役与合并记录
 
-两者都不能单独决定交付：门看的是**裁定记录**，不是枚举数量，也不是模型的自述。
-
-## 枚举器的能力边界（必须知道）
-
-2026-09-26 的第二次漂移跑测（`b2-forward-test/round2`，四处都不含新数字）证明了一件事，也划出了一条线：
-
-- **它指得到的**：写出来的数字、引号原话、语气强度词（现在含「普遍 / 大多数 / 多数 / 主流 / 几乎」）。扩充词表能把「消费者**普遍**对价格敏感」这类从"零命中"变成"指得到"。
-- **它永远指不到的**：**成品里"少写了什么"** —— 同比口径被删掉、两条原话只引了对结论有利的那一条、把「一位受访者」写成「多位受访者」。这些在成品里**没有对应的字面**，枚举器无从下手。
-
-**所以：地图不是检查的全部。** 检查者必须**回读来源**，把"来源里有、成品里没有"当成一等漂移（`drifting` 的限定条件丢失与选择性引用，`mismatch` 的主体放大）。**不要指望靠扩充词表解决这一类** —— 那是把语义问题伪装成枚举问题。
-
-## 动了 X 会牵连什么
-
-| 你要改 | 该动哪里 | 会牵连什么 |
-|---|---|---|
-| 枚举规则（漏了什么） | `scripts/enumerate-surface.mjs` | `evals/run.mjs` 的"抓全"断言立刻要跟着加样例；否则规则退化了没人知道 |
-| 交付门规则 | `scripts/validate-fact-audit.mjs` 的 `checkGate` | 四个调用方 Skill 的完成标准要同步（它们引用了门的行为） |
-| 产出字段 | `contracts/fact-audit.schema.json` | 校验器自动跟着变；调用方的 Stage 文档要改 |
-| 门里那条「盲区必须抄过来」 | 本模块 + 来源索引的 `blind_spots` 定义 | 两处的盲区语义必须一致 —— 这是跨两个公共模组的缝 |
-
-## 已知重复（诚实登记）
-
-`scripts/validate-fact-audit.mjs` 里那段通用结构校验器，与 `planners-source-index` 的同名实现是**同一套写法**（约 35 行）。按「rule of three」暂时留着：出现**第三个**消费者时抽成公共件。抽之前不要在两边做不同的修改 —— 那样它们就不再是同一套了。
-
-## 退役
-
-（暂无。）
+- 吸收原 `00-system/planners-source-index` 契约、校验器与全部 24 条回归至本模块（原独立目录待上游迁移完成后统一归档）。
+- 消除原 `validate-source-index.mjs` 与 `validate-fact-audit.mjs` 两份重复的 `validateNode()` 实现，收敛为单一 `scripts/lib/schema-validate.mjs`。

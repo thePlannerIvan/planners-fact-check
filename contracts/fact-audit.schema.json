@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "fact-audit/1.0.0",
+  "$id": "fact-audit/1.1.0",
   "title": "Fact Audit",
-  "description": "一次事实核查的产出：默认通过，只列可疑项；每条都必须有裁定，否则交付门不放行。",
+  "description": "一次事实核查的产出：默认通过，只列可疑项与未匹配孤儿数字交待；1.1.0 起强制绑定预扫清单、脚本复算与 --gate 硬阻断。",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -13,7 +13,11 @@
   ],
   "properties": {
     "contract_version": {
-      "const": "fact-audit/1.0.0"
+      "enum": [
+        "fact-audit/1.0.0",
+        "fact-audit/1.1.0"
+      ],
+      "description": "1.0.0 为旧版过渡契约（兼容旧上游直至迁移）；新核查一律写 fact-audit/1.1.0。"
     },
     "artifact": {
       "type": "object",
@@ -34,13 +38,54 @@
         }
       }
     },
+    "surface": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "sha256"
+      ],
+      "description": "对应 enumerate-surface.mjs 产出的预扫清单绑定（fact-audit/1.1.0 必填）",
+      "properties": {
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "unmatched_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "unmatched_ids": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
     "source_index": {
       "type": "object",
       "additionalProperties": false,
       "required": [
         "path"
       ],
-      "description": "这次核查依据的来源索引（source-index/2.0.0）",
+      "description": "这次核查依据的来源索引（source-index/2.1.0，兼容 2.0.0）",
       "properties": {
         "path": {
           "type": "string",
@@ -52,14 +97,14 @@
             "null"
           ],
           "pattern": "^[a-f0-9]{64}$",
-          "description": "**索引文件自身**的 index_sha256（即 source-index 里那个字段的原值），不是被引用来源的哈希；取不到就留 null —— 不要拿原生文件哈希顶替它。"
+          "description": "**索引文件自身**的 index_sha256（即 source-index 里那个字段的原值），不是被引用来源的哈希；1.1.0 在 --gate 下必填非空。"
         },
         "read_at": {
           "type": [
             "string",
             "null"
           ],
-          "description": "读它的时间（替代哈希三方互绑的记录）"
+          "description": "读它的时间"
         }
       }
     },
@@ -68,7 +113,7 @@
         "string",
         "null"
       ],
-      "description": "跑这次核查的执行者（子代理 id / 模型名）。独立上下文是这道检查唯一的强制力来源，所以必须记下来"
+      "description": "跑这次核查的执行者（独立子代理 id / 模型名）。独立上下文是这道检查唯一的强制力来源"
     },
     "checked_at": {
       "type": [
@@ -111,7 +156,7 @@
     },
     "suspects": {
       "type": "array",
-      "description": "**只有可疑项**。默认通过的意思是：这一条不对，才会出现在这里",
+      "description": "**可疑项与必须交待的孤儿数字**。每条都必须有明确归类与裁定",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -127,10 +172,18 @@
             "type": "string",
             "minLength": 1
           },
+          "surface_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "description": "可选：对应 surface.json 候选项 id（用于显式关联 unmatched_in_sources）"
+          },
           "surface": {
             "type": "string",
             "minLength": 1,
-            "description": "成品里的原句（不改写）"
+            "description": "成品里的原句或数字字面（不改写）"
           },
           "location": {
             "type": "object",
@@ -235,25 +288,71 @@
               "null"
             ],
             "additionalProperties": false,
-            "description": "class=derived 时把算式摊开：分子／分母／口径",
+            "description": "class=derived 时把算式摊开：op/formula/分子/分母/values/reported/recomputed/tolerance/agrees",
             "properties": {
+              "op": {
+                "enum": [
+                  "ratio",
+                  "pct",
+                  "growth",
+                  "diff",
+                  "sum",
+                  "product",
+                  null
+                ]
+              },
+              "formula": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "numerator": {
                 "type": [
                   "string",
+                  "number",
                   "null"
                 ]
               },
               "denominator": {
                 "type": [
                   "string",
+                  "number",
+                  "null"
+                ]
+              },
+              "values": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": [
+                    "string",
+                    "number"
+                  ]
+                }
+              },
+              "reported": {
+                "type": [
+                  "string",
+                  "number",
                   "null"
                 ]
               },
               "recomputed": {
                 "type": [
                   "string",
+                  "number",
                   "null"
                 ]
+              },
+              "tolerance": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0
               },
               "agrees": {
                 "type": [
@@ -271,7 +370,7 @@
               "accepted_with_caveat",
               "no_source"
             ],
-            "description": "pending 就是没裁定 —— 交付门会因为它不放行"
+            "description": "pending 就是没裁定；fact-audit/1.1.0 --gate 下任何 confirmed / no_source / pending 均不放行"
           },
           "decided_by": {
             "enum": [
@@ -282,7 +381,7 @@
           },
           "note": {
             "type": "string",
-            "description": "confirmed 时要写『改什么』；accepted_with_caveat 时要写人接受的理由"
+            "description": "confirmed 时写改什么；accepted_with_caveat 时写人接受的理由；non_factual/planned 写归因说明"
           }
         }
       }

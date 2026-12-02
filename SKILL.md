@@ -1,52 +1,95 @@
 ---
 name: planners-fact-check
-description: 对照成品与原始资料，检查事实漂移、算错和主体时间单位错配，只输出可疑项。三个调用时点：`planners-bypage` 在完整逐页稿审阅前、`planners-proposal` 在判断与主线阶段、`planners-ppt-hell` 在改过内容之后；也可独立核对任一手稿与资料。
+description: 统一管理来源台账（source-index/2.1.0 写入与校验）并在独立上下文下核查事实漂移、算错与主体时间单位错配。供 `planners-quali-box`、`planners-quanti-box`、`planners-proposal`、`planners-bypage`、`planners-ppt-hell` 与 `video-manager` 调用（`bypage` 审阅前、`proposal` 主线阶段、`ppt-hell` 改稿后，及独立核对任意手稿与来源）。
 ---
 
 # Planners Fact Check
 
 > 由阿祖不看 TVC 创建与维护。个人网站 https://demyth.info，联系邮箱 `Lawyif@163.com`。来源信息不默认写入客户交付物。
 
-核对事实，不判断策略解释是否成立。检查数字、引用、时间、主体、单位、分母、限定及事实强度是否与来源一致；计算结论重算。结果只列可疑项，空清单表示本次实际读取范围内未发现疑点，不代表未读取的部分也正确。
+公共系统层（`00-system/planners-fact-check`）唯一证据与事实核查底座：统一承担**来源台账写入/更新/校验**（`source-index/2.1.0`，吸收原 `planners-source-index`）与**独立上下文事实核查 + 四条轻确定性护栏**（`fact-audit/1.1.0`，过渡兼容 `1.0.0`）。
 
-## 调用与续检
+## 独立性边界（防造假机制）
 
-调用方提供四项：本 Skill 路径、当前成品绝对路径、权威 `source-index.json` 绝对路径、`fact-audit.json` 输出路径。核查使用独立上下文，只读取成品、来源和既有核查记录，不携带作者推理或要求核查员接受的结论。
+**防造假独立性依靠运行时另起不携带作者推理或暗示的独立核查子代理上下文，而非磁盘目录切分。** 写作或分析代理可以调用 `scripts/source-index.mjs` 登记来源台账，但不得兼任自己产出的事实核查员。
 
-同项目续检优先复用原核查子代理：调用方在项目记忆记录其 ID、角色、已核成品版本及来源读取范围。仍可用时给它最新文件路径、变化范围和用户已明确裁定的事实例外；已关闭但可恢复时恢复再派单。原代理不可恢复或参与过写作导致独立性不成立时，新建独立核查员，移交既有核查文件并记录替换原因。资料阅读或写作代理可各自续接，但不兼任自己内容的核查员。线程内工具 ID 仅用于真实可续接的会话，不因记忆中有 ID 就假定它可调用。
+调用事实核查时，父流程仅提供四项：本 Skill 路径、当前成品绝对路径、权威 `source-index.json` 绝对路径、`fact-audit.json` 输出路径。**不给预期答案、作者意图或“这里应该没问题”的暗示。**
 
-复用代理不等于复用结论。只有成品、来源依据、覆盖与盲区仍相同，且旧结果真实可读有效时，才沿用核查结果。Proposal 结构批准不覆盖随后写出的逐页成品；PPT Hell 只改排版时消费已批准正式稿及其有效核查，不重复核查。改变事实、证据或限定时，原核查员回读受影响段落，必要时扩展到关联页，更新同一核查文件。未变化部分保留有效工作；新 Hash 由读取新成品生成，不能由作者改 Hash 代替续检。
+同项目续检优先复用原核查子代理（记录其 ID、已核成品版本及读取范围）；原代理不可恢复或参与过写作时，新建独立核查员并移交既有 `fact-audit.json`。复用代理不等于复用结论：成品、来源索引或盲区变化时必须回读受影响段落，新哈希由读取新成品生成，严禁改哈希代替续检。
 
-## 1. 准备可读来源
+---
 
-读取 `planners-source-index` 及输入索引；原文件定位基于索引目录和 `source_root`，`audit_layer.path` 基于索引目录。沿用同一索引、来源 ID 和有效读取层；缺读时补读相关原文或视觉内容，按索引契约记录方法、锚点、覆盖及盲区。
+## 一、统一来源台账 CLI（`source-index/2.1.0`）
 
-文件能力不足时查找已有文件/OCR 工具；安装或联网遵循环境权限。实际尝试仍不可读的部分登记为盲区，写清范围、尝试和影响。原文件是权威依据，可读副本是读取层，不另建竞争索引。
-
-完成于：相关依据可读取，实际覆盖与未读取范围明确。
-
-## 2. 对照成品与来源
-
-先枚举成品中的字面候选，再整段回读来源寻找删分母、丢限定、弱化反例等枚举器无法发现的漂移：
+各上游（`quali-box` / `quanti-box` / `proposal` / `bypage` / `video-manager`）统一通过唯一命令行接口维护 `source-index.json`，禁止各自手拼 JSON（`quanti-box` 的 Quick 档只做描述与单表比较、不出结论级判断时允许不落盘，升级至 Standard/Deep 时必须补交）：
 
 ```bash
-node scripts/enumerate-surface.mjs <成品> --out <工作目录>/surface.json
+# 1. 初始化台账骨架
+node scripts/source-index.mjs init <source-index.json> --source-root <dir>
+
+# 2. 登记来源（非 unread 必须显式给 --provenance 与 --role，绝不静默设为 primary）
+node scripts/source-index.mjs register <source-index.json> \
+  --id <source_id> --path <相对source_root路径> --kind <document|workbook|corpus|image|media|other> \
+  --role "<材料用途>" --provenance <primary|secondary|press|summary> \
+  [--mode <source_file|audit_companion|normalized_table|normalized_corpus>] \
+  [--audit-path <相对索引目录路径>] [--audit-method <str>] [--anchor-marks <str>] \
+  [--snapshot-sha256 <hex>] [--coverage <full|partial|sampled|excluded|unread>] \
+  [--scope "<已读范围>"] [--reason "<缺口/未读原因>"] [--impact "<会让哪些判断不成立>"] \
+  [--counts '{"pages":10}'] [--stamp]
+
+# 3. 单独补录盲区并盖章
+node scripts/source-index.mjs blind-spot <source-index.json> [--source-id <id>] \
+  --scope "<缺口范围>" --reason "<原因>" --impact "<对结论的影响>" --stamp
+
+# 4. 盖章或校验
+node scripts/source-index.mjs stamp <source-index.json> [--strict-files]
+node scripts/source-index.mjs validate <source-index.json> [--text] [--strict-files] [--stamp]
 ```
 
-`class_hint` 只是读取线索，不是裁定。年份、历史预算或已发生排期仍可能是事实；列表序号、型号才按语境排除。四类处理：引用事实 `quoted` 回原文比对语义；派生事实 `derived` 写清分子、分母、口径并重算；明确未来方案设定 `planned` 标明设定；非事实 `non_factual` 排除。
+台账刚性约束：
+- **来源等级（`provenance`）与哈希分离**：`origin.sha256` 只证明文件未变，`provenance` 决定能否被结论引用。`primary`（一手原文）/ `secondary`（二手分析）可作结论证据；`press` 须标明媒体转述；**`summary` 仅作线索，禁止作为结论依据**。
+- **`unread` 跳过读盘**：`coverage=unread` 时跳过文件读取与哈希计算（`origin.sha256: null`），必须写 `--reason` 与 `--impact`。
+- **盲区双登记**：`partial` 与 `sampled` 必须在 `blind_spots[]` 拥有对应 `{source_id, scope, reason, impact}`。二进制材料须主动寻找/安装提取工具生成可读 `audit_companion`；真试过仍不行再登记盲区并写明试过什么。
 
-按 `contracts/fact-audit.schema.json` 写结果。`artifact` 指向实际核过的正式稿及其 Hash；`source_index.path` 指向同一权威索引，`index_sha256` 是索引字段原值而非原文件 Hash；记录实际 `read_at`、`checker` 和 `checked_at`。盲区携带来源 ID、范围、原因、影响；疑点写原句、页/行、证据定位、错因和裁定。发现问题可修正后续检；无依据的事实不能靠空疑点清单宣称已证实。
+---
 
-完成于：实际内容已对照，计算已复算，可疑项与盲区已落盘。
+## 二、独立事实核查流程与四条轻确定性护栏
 
-## 3. 校验与返修
+### 1. 准备可读来源
+
+核查员按 `source-index.json` 的 `source_root` 与 `audit_layer.path` 定位并读取原文。缺读或遇到未提取的二进制文件时先尝试抽取能力再补齐台账与盲区，原文件是权威依据，派生副本是读取层。
+
+### 2. 预扫枚举与孤儿数字检测（护栏 1 + 护栏 2）
+
+先跑预扫生成带指纹的核对地图并检测孤儿数字，再整段回读来源原文寻找枚举器指不到的语义漂移（删分母、丢限定条件、把「一位」写成「多位」、选择性引用等）：
 
 ```bash
-node scripts/validate-fact-audit.mjs <fact-audit.json> --gate
+node scripts/enumerate-surface.mjs <成品> --source-index <source-index.json> --out <工作目录>/surface.json
 ```
 
-`valid` 仅表示结构及裁定有效，不等于无错误；读取 `errors`、`warnings` 和疑点裁定。`pending` 待裁定；`confirmed` 待修正；`no_source` 需补证、撤除或由用户明确接受边界。`accepted_with_caveat` 必须有真实用户决定及其理由，核查员据此记录 `decided_by=human`。一般页面批准不自动接受某条事实例外。
+脚本产出：
+- **`surface_sha256` 与 `artifact.sha256`（护栏 1）**：将核查结论绑定到当前预扫快照与成品版本；
+- **`unmatched_in_sources[]`（护栏 2）**：将成品全部数字（千分位逗号归一）与 `source-index` 中可读来源全文（`audit_companion` / `normalized_table` / `normalized_corpus` / 文本 `source_file`）比对，列出零次出现的孤儿数字；`unread` 与二进制来源会标明于 `skipped_sources`；
+- 中文数字与成数（`CJK_NUM`）与阿拉伯数字同样仅看 `±24` 字符邻近窗口判定 `class_hint`。
 
-稿件变化、缺失或依据不可读时，交付门拒绝旧结果；来源覆盖与盲区变化需重新核对。校验器不是语义核查员，也不能仅凭通过证明来源内容没变。调用方负责把返修意见、核查和审阅绑定到当前正式稿。先写结果文件再通知调用方，交出可回读路径及待处理疑点；修改后续检，交付时仍有 `confirmed` 或 `no_source` 就不是完成。
+### 3. 编写 `fact-audit.json`（`fact-audit/1.1.0`）
 
-日常不建立逐数字账本、额外来源互绑协议或图片检查状态机。维护接口与测试时读取 `references/architecture.md`；公开回归入口为 `node evals/run.mjs`。
+按 `contracts/fact-audit.schema.json` 输出 `fact-audit/1.1.0`（过渡期仍兼容旧 `1.0.0` 直至调用方全量迁完）：
+
+- **绑定三元组**：`artifact`（当前成品路径与 `sha256`）、`surface`（`path` / `sha256` / `unmatched_count`）、`source_index`（`path` 与非空 `index_sha256`）；同时记录 `checker`、`checked_at` 与从来源索引抄过来的全部 `blind_spots[]`。
+- **逐条交待全部孤儿数字（护栏 2）**：`unmatched_in_sources[]` 中每一项必须在 `suspects[]` 有对应条目（关联 `surface_id` 或同行同字面数字），并明确归类：`derived`（配齐 `check`）、`planned`（附设定说明）、`non_factual`（附非事实理由）、`quoted`（需合法非 `summary` `evidence` 与说明）、`confirmed` 或人类裁定的 `accepted_with_caveat`。
+- **衍生算式结构化摊开（护栏 3）**：任何 `class === "derived"` 必须填写 `check`（`op`: `ratio|pct|growth|diff|sum|product` 或安全四则表达式 `formula`，加 `numerator`/`denominator`/`values`、`reported`、`recomputed`、`agrees`、`tolerance`）。
+
+### 4. 交付门禁与返修（护栏 3 + 护栏 4）
+
+```bash
+node scripts/validate-fact-audit.mjs <fact-audit.json> --gate [--surface <surface.json>]
+```
+
+`fact-audit/1.1.0` 在 `--gate` 下执行四条硬阻断（任一失败即非零退出码）：
+1. **预扫绑定**：缺失 `surface.sha256`、与磁盘 `surface.json` 不符或 `surface.artifact.sha256` 与成品不符；
+2. **孤儿数字漏交待**：`unmatched_in_sources[]` 有任一条未在 `suspects[]` 明确归类说明；
+3. **衍生算式脚本复算**：`derived` 缺 `check`（`derived_without_check`）、`formula`/`op` 复算结果与 `recomputed` 不符（`derived_recompute_mismatch`）、或 `reported`/`agrees`/裁定自相矛盾（`derived_mismatch`）；
+4. **真实交付阻断与来源上限**：`source_index.index_sha256` 缺失、引用不存在的 `evidence.source_id`（`unknown_evidence_source`）、引用 `provenance: "summary"` 材料作证据（`summary_cited_as_evidence`），或存在任何未解决的 `pending`、`confirmed`（`confirmed_unresolved`）与 `no_source`（`no_source_unresolved`）。仅当用户真人给出明确理由并记录 `verdict: "accepted_with_caveat"` + `decided_by: "human"` + 非空 `note` 时方可放行。
+
+日常不恢复千行跨文件重正则匹配引擎。维护接口与回归测试见 `references/architecture.md`，唯一回归入口为 `node evals/run.mjs`。

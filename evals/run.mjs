@@ -13,6 +13,9 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runSourceIndexEvals } from './source-index.mjs';
+import { runSourceIndexCliEvals } from './source-index-cli.mjs';
+import { runGuardrailEvals } from './guardrails.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '..');
@@ -213,6 +216,10 @@ console.log('\n[续检接口]');
   if (result.code !== 0 && codes(result).includes('blind_spot_not_carried')) ok('盲区来源身份与影响必须保留');
   else bad('相同范围掩盖了盲区来源变化');
 }
+runSourceIndexEvals({ ok, bad });
+await runSourceIndexCliEvals({ ok, bad });
+runGuardrailEvals({ ok, bad });
+
 rmSync(dir, { recursive: true, force: true });
 console.log(failed ? `\n${assertions} 条断言，${failed} 条失败` : `\n全部通过（${assertions} 条断言）`);
 process.exit(failed ? 1 : 0);

@@ -1,10 +1,11 @@
 # Planners Fact Check
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-2563eb)](LICENSE)
-[![Contract](https://img.shields.io/badge/contract-fact--audit%2F1.0.0-0f766e)](contracts/fact-audit.schema.json)
+[![Contract](https://img.shields.io/badge/contract-fact--audit%2F1.1.0-0f766e)](contracts/fact-audit.schema.json)
+[![Source Index](https://img.shields.io/badge/source--index-2.1.0-0369a1)](contracts/source-index.schema.json)
 [![Node](https://img.shields.io/badge/node-%3E%3D20-339933)](https://nodejs.org)
 
-**用独立的“冷眼旁观者”检查写好的稿子、PPT 或报告：数字算错了吗？引用的原话断章取义了吗？把 A 品牌的数据安到 B 品牌上了吗？**
+**统一管理来源台账（`source-index/2.1.0`），并在干净的独立上下文里用“冷眼旁观者”核查写好的稿子、PPT 或报告：数字算错了吗？原话断章取义了吗？引用了二手摘要冒充一手事实吗？**
 
 > 作者：阿祖不看 TVC（小红书同名）· [demyth.info](https://demyth.info) · [Lawyif@163.com](mailto:Lawyif@163.com)
 
@@ -12,23 +13,23 @@
 
 ## 一句话看懂：它帮你做什么
 
-文章、PPT 或方案写完准备发出之前，最隐蔽、代价最大的错往往不是文笔不好，而是**事实悄无声息地跑偏了**：
+文章、PPT 或研究报告交付前，最隐蔽、代价最大的错往往是**来源界限不清与事实漂移**：
 
-- 引用的百分比被“顺手四舍五入”或者丢了分母；
-- 原本只有特定人群或特定年份成立的限定条件，改稿改着改着被删掉了；
-- 从原始资料算出来的同比增长、差值自己算错了，或者把竞品 A 的指标张冠李戴给了产品 B。
+- 还没读或只抽样读了几页的资料，下游当成了“全量已核”；或者把别人总结的二次摘要（`summary`）静默当成一手依据；
+- 正文里出现了原始资料根本没提过的数字（手误、无来源或临时编造），人工扫读漏过去了；
+- 同比增长、占比、差值明明分子分母对不上，模型却自称“已复算一致”。
 
-更关键的是：**让写稿的同一个对话自己查自己往往没用**，因为模型还带着刚写完时的脑补惯性。**Planners Fact Check** 在干净的独立上下文里，只拿「成品 + 原始资料」对照核查，**默认只交出一份“可疑点短清单”**，有未处理的疑点就不放行交付：
+**Planners Fact Check** 在公共系统层合并了来源台账与事实核查：一边提供唯一的来源写入 CLI 守住入库可信度，一边用“**四条轻确定性护栏 + 独立核查子代理上下文**”守住交付门禁（`--gate`）：
 
 ```text
-写完的文稿 / PPT 文案 + 原始参考资料
-  → 1. 抓出会被读者当事实的句子（引用 / 衍生计算 / 方案设定 / 非事实）
-  → 2. 独立上下文回读原文核对，计算类数字列出分子分母重算一遍
-  → 3. 对照盲区账本（明确哪些资料根本没读到，不瞎写“已验证”）
-  → 输出：仅含可疑项的 fact-audit 清单 + 交付放行门（--gate）
+原始资料
+  → 1. source-index.mjs 统一入账（严禁缺省/洗白 provenance，unread 跳过读盘，盲区独立成册）
+  → 2. enumerate-surface.mjs --source-index 预扫指纹 + 抓出未在来源出现的孤儿数字
+  → 3. 独立子代理（不带作者推理）回读来源原文，摊开 derived 分子分母与孤儿数字归类
+  → 4. validate-fact-audit.mjs --gate 硬门禁（校验指纹/孤儿交待/脚本复算/拦死未修错与 summary 证据）
 ```
 
-**所属生态位（质检门）**：在工作流里被 [Planners Proposal](https://github.com/thePlannerIvan/Planners-Proposal-System)、[Planners Bypage](https://github.com/thePlannerIvan/planners-bypage) 和 [Planners PPT Hell](https://github.com/thePlannerIvan/planners-ppt-hell) 按需唤醒做交付前核查；**也完全支持你随时单独调用**，拿一份成稿和几份参考文件当场揪出事实错误。
+**所属生态位（公共底座）**：为 [Planners Quali Box](https://github.com/thePlannerIvan/planners-quali-box)、[Planners Quanti Box](https://github.com/thePlannerIvan/planners-quanti-box)、[Planners Proposal](https://github.com/thePlannerIvan/planners-proposal)、[Planners Bypage](https://github.com/thePlannerIvan/planners-bypage)、[Planners PPT Hell](https://github.com/thePlannerIvan/planners-ppt-hell) 与 `video-manager` 提供唯一来源台账与事实核查底座；**也支持你随时单独调用**。
 
 ---
 
@@ -36,46 +37,27 @@
 
 | 你想检查什么 | 该不该用我 | 核心做法 |
 | --- | --- | --- |
-| 数字、引用、时间、主体、分母、限定条件有没有写错/算错 | **用我 (`planners-fact-check`)** | 4 类事实分治：`quoted` 回原文核对；`derived` 重算核验；`planned` 标记为未来方案设定；`non_factual` 跳过 |
-| 错别字、标点、病句、语感、全网新闻真伪查证 | 改用 [`editor`](https://github.com/thePlannerIvan/editor) | `editor` 管语言校对与红绿修订页；`fact-check` 专攻**手稿相对于给定原始资料**是否漂移 |
-| 判断“这套商业策略逻辑到底高不高明” | **不适用** | 我只管“事实忠实”，不管“观点好不好” |
+| 登记来源文件、可信度等级（`primary/secondary/press/summary`）与未读盲区 | **用我 (`source-index.mjs`)** | 唯一 CLI 写入、自动计算 SHA-256（`unread` 跳过）、盖章锚定 `index_sha256` |
+| 数字、引用、时间、主体、分母、限定条件有没有写错/算错 | **用我 (`planners-fact-check`)** | 预扫绑定 + 孤儿数字强制交待 + 脚本算式复算 + 独立子代理整段回源 |
+| 错别字、标点、病句、语感 | 改用 [`editor`](https://github.com/thePlannerIvan/editor) | `editor` 管语言校对与红绿修订页；`fact-check` 专攻**手稿相对于给定原始资料**是否漂移 |
+| 判断“这套商业策略逻辑到底高不高明” | **不适用** | 我只管“来源与事实忠实”，不管“观点好不好” |
 
 ### 它怎么保证不自欺欺人？
 
-1. **读不到绝不硬编**：遇到 PDF、扫描件、旧版 `.xls/.doc` 等难读文件，会先尝试寻找并调用解析/OCR 工具；实在读不到，必须诚实登记进 `blind_spots[]`，明说“这一段没读到，下面结论无法背书”。
-2. **绿灯不等于“完全没错”**：`--gate` 放行只说明每条疑点都被人类或修正动作裁定过（没有 `pending` 悬而未决）；若里面还标着 `confirmed`（确认有错），必须先把稿件改掉才能最终交付。
+1. **防造假靠独立上下文**：核查必须由不携带写作推理的独立子代理上下文执行，不让作者自查自批。
+2. **入库不洗白**：`source-index.mjs register` 对非 `unread` 来源强制要求明确传入 `provenance`，绝不默认填入 `primary`；引用 `summary` 作证据在 `--gate` 直接报错。
+3. **不漏孤儿数字、不信口头算式**：所有在来源全文未出现过的数字必须逐条交待；所有 `derived` 数值由脚本内置安全解析器复算验真。
+4. **真交付拦截**：`--gate` 遇到未修正的 `confirmed`、未处理的 `no_source`、缺失 `index_sha256` 或 `surface_sha256` 时直接返回非零退出码阻断交付。
 
 ---
 
 ## 快速开始与安装
 
-### 1. Codex / Claude Code 用户
-
 ```bash
 npx skills add https://github.com/thePlannerIvan/planners-fact-check --skill planners-fact-check
 ```
 
-或克隆到本地 Skill 目录：
-
-```bash
-git clone https://github.com/thePlannerIvan/planners-fact-check.git ~/.codex/skills/planners-fact-check
-# 或
-git clone https://github.com/thePlannerIvan/planners-fact-check.git ~/.claude/skills/planners-fact-check
-```
-
-DSH 用户若已安装 `planners-proposal`、`planners-bypage` 或 `planners-ppt-hell`，核查会在相应阶段自动衔接；需要独立使用时在对话中点名 `$planners-fact-check` 即可。
-
-### 2. 直接这样问它
-
-```text
-用 $planners-fact-check 核对一下这份方案终稿和文件夹里的几份原始报告：
-有没有数字算错、口径偷换、或者引用跟原文对不上的地方？只给我列出可疑点。
-```
-
-### 真实依赖
-
 - **环境要求**：Node.js 20+，零第三方包。**不依赖 DSH**，可在任何运行时使用。
-- **配套契约**：读取 [`planners-source-index`](https://github.com/thePlannerIvan/planners-source-index) 规范的来源索引文件（了解哪些来源已读、哪些是盲区）。
 
 ---
 
@@ -85,20 +67,19 @@ DSH 用户若已安装 `planners-proposal`、`planners-bypage` 或 `planners-ppt
 ### 最小 CLI 工作流
 
 ```bash
-# 1. 从成品抓出会被读者当事实的条目
-node scripts/enumerate-surface.mjs <成品文件> --out work/surface.json
+# 1. 初始化并登记来源台账
+node scripts/source-index.mjs init work/source-index.json --source-root ../raw
+node scripts/source-index.mjs register work/source-index.json \
+  --id src-report --path report.md --kind document --role "主调研报告" --provenance primary --stamp
 
-# 2. 在独立上下文里回读成品 + source-index.json + surface.json，产出 work/fact-audit.json
+# 2. 枚举核对地图并捕获孤儿数字
+node scripts/enumerate-surface.mjs deliverable.md --source-index work/source-index.json --out work/surface.json
 
-# 3. 交付门检查（存在 pending / confirmed 无说明 / 非人类 accepted_with_caveat 即阻断）
-node scripts/validate-fact-audit.mjs work/fact-audit.json --gate
+# 3. 独立上下文核查写 work/fact-audit.json (fact-audit/1.1.0)
+
+# 4. 交付门禁检查
+node scripts/validate-fact-audit.mjs work/fact-audit.json --gate --surface work/surface.json
 ```
-
-### 三家自动调用时点（与 `SKILL.md` 对齐）
-
-- `planners-proposal`：在判断与主线成型阶段按需调用
-- `planners-bypage`：在完整逐页稿交付审阅前调用
-- `planners-ppt-hell`：在修改了页面实质内容之后调用（仅微调视觉排版时不重复触发）
 
 ### 自检与目录结构
 
@@ -111,14 +92,24 @@ planners-fact-check/
 ├── SKILL.md
 ├── GOTCHAS.md
 ├── contracts/
-│   └── fact-audit.schema.json          # 产出契约（fact-audit/1.0.0）
+│   ├── source-index.schema.json        # 来源台账契约（source-index/2.1.0）
+│   └── fact-audit.schema.json          # 事实核查契约（fact-audit/1.1.0）
 ├── scripts/
-│   ├── enumerate-surface.mjs           # 枚举事实候选面
-│   └── validate-fact-audit.mjs         # 唯一校验器 + --gate 交付门
+│   ├── lib/
+│   │   ├── schema-validate.mjs         # 共享 JSON Schema 校验核
+│   │   ├── json-hash.mjs               # 规范化 JSON 与 SHA-256 工具
+│   │   └── derived-calc.mjs            # 无 eval 衍生算式复算器
+│   ├── source-index.mjs                # 唯一来源台账写入/更新/盖章/校验 CLI
+│   ├── validate-source-index.mjs       # 来源台账校验器
+│   ├── enumerate-surface.mjs           # 枚举事实候选面 + 孤儿数字检测
+│   └── validate-fact-audit.mjs         # 核查校验器 + --gate 交付门
 ├── evals/
-│   └── run.mjs                         # 漂移样例与干净样例回归测试
+│   ├── run.mjs                         # 总回归入口
+│   ├── source-index.mjs                # 来源台账契约与坏样例回归
+│   ├── source-index-cli.mjs            # 来源台账写入 CLI TDD 回归
+│   └── guardrails.mjs                  # 四条轻护栏 TDD 回归
 └── references/
-    └── architecture.md                 # 调用缝与边界说明
+    └── architecture.md                 # 模块表、调用缝与护栏设计
 ```
 
 </details>
@@ -128,12 +119,5 @@ planners-fact-check/
 ## 品牌边界、开源协议与商业合作
 
 - **许可协议**：以 [AGPL-3.0-only](LICENSE) 发布，可商业使用，修改版或通过网络提供的服务须公开对应源码。
-- **署名边界**：可疑清单默认不写入任何作者品牌字段；开源署名见 [NOTICE](NOTICE)，名称使用边界见 [TRADEMARK.md](TRADEMARK.md)。
+- **署名边界**：核查与台账产物默认不写入任何作者品牌字段；开源署名见 [NOTICE](NOTICE)，名称使用边界见 [TRADEMARK.md](TRADEMARK.md)。
 - **商业支持**：私有部署、企业审计流定制或闭源授权，请联系 `Lawyif@163.com` 或访问 [demyth.info](https://demyth.info)，详见 [COMMERCIAL.md](COMMERCIAL.md)。
-
-## 相关项目
-
-- [Planners Source Index](https://github.com/thePlannerIvan/planners-source-index) —— 输入端来源索引与盲区账本
-- [Planners Bypage](https://github.com/thePlannerIvan/planners-bypage) —— 多源资料 → 逐页 PPT 文案
-- [Planners Proposal](https://github.com/thePlannerIvan/Planners-Proposal-System) —— 策略共创与 Storyline 工作台
-- [Planners PPT Hell](https://github.com/thePlannerIvan/planners-ppt-hell) —— 可编辑 PPT 与视频静态画面制作

@@ -32,14 +32,14 @@
 - **状态**：已修（`CJK_NUM`）。
 - **module**：`scripts/enumerate-surface.mjs`
 
-## 4. 通用结构校验器与 `planners-source-index` 是两份同写法实现
+## 4. 原跨模块重复的 Schema 校验器已收敛为单一公共内核
 
-- **现象**：两个公共模组各有一份约 35 行的「对着 JSON Schema 跑」的轻校验器。
-- **原因**：公共模组的**分发**方式决定了它们各自独立发布，跨模组 import 会断（见 development-plan §0）。
-- **行为修正**：按「rule of three」暂时保留两份；**出现第三个消费者时抽成公共件**。在那之前，两边不要各自演化 —— 那样它们就不再是同一套了。
-- **证据**：`planners-source-index/scripts/validate-source-index.mjs` 与 `planners-fact-check/scripts/validate-fact-audit.mjs`。
-- **状态**：登记待抽（已写进 `references/architecture.md` 的「已知重复」）。
-- **module**：跨两个公共模组
+- **现象**：早期 `planners-source-index` 与 `planners-fact-check` 各自维护一份 `validateNode()`，前者已补 `minimum` 与对象 `additionalProperties`，后者未同步。
+- **原因**：原拆为两个独立目录时跨包 import 会断。
+- **行为修正**：两模块已合并入 `00-system/planners-fact-check`，抽取唯一 `scripts/lib/schema-validate.mjs` 供 `validate-source-index.mjs` 与 `validate-fact-audit.mjs` 共用。
+- **证据**：`scripts/lib/schema-validate.mjs`。
+- **状态**：已合并解决。
+- **module**：`scripts/lib/schema-validate.mjs`
 
 ## 5. 枚举器抓不到「成品少写了什么」——这是它的能力边界，不是 bug
 
@@ -85,13 +85,13 @@
 - **状态**：无需改动（作为闸门有效性的证据留档）。
 - **module**：`scripts/validate-fact-audit.mjs`
 
-## 10. 门放行 ≠ 成品没问题 —— 这句话必须写在输出里
+## 10. 旧版门“带着 confirmed 放行”已升级为 1.1.0 硬阻断
 
-- **现象**：真实案例回放（`b2-real-replay`）里门**放行**了，但带着 3 条 `confirmed`（判为要改）。执行者主动点出「放行不等于没问题」；若不点出来，看输出的人极易把放行当成"这份稿干净"。
-- **原因**：门的判据是「没有未裁定项」—— 一个**流程判据**，不是**质量判据**。
-- **行为修正**：`--gate` 的输出必须带 `confirmed` 计数，并在 >0 时明说"改完才是可交付"；SKILL.md 的交付门一节写死这条语义。
-- **证据**：`b2-real-replay` 的回报第 1 节。
-- **状态**：已修。
+- **现象**：早期（`fact-audit/1.0.0`）`b2-real-replay` 里 `--gate` 曾带着 3 条 `confirmed` 放行，仅在输出提示“改完才是可交付”，导致下游仍可能把放行当成“稿件干净”。
+- **原因**：旧版门只检“有没有 `pending`”，不拦截未修正的 `confirmed` 与未处理的 `no_source`。
+- **行为修正**：`fact-audit/1.1.0` 起 `--gate` 对任何 `confirmed`（`confirmed_unresolved`）与 `no_source`（`no_source_unresolved`）一律非零退出码阻断；草稿模式仍可输出 `confirmed` 供作者返修，但只有修正并续检通过后 `--gate` 才放行（`1.0.0` 过渡兼容保留至调用方迁移完成）。
+- **证据**：`b2-real-replay` 回报与 `evals/guardrails.mjs` 护栏 4 测试。
+- **状态**：已升级为 `1.1.0` 硬拦截。
 - **module**：`scripts/validate-fact-audit.mjs` + `SKILL.md`
 
 ## 11. 读不到来源时，先去找能力，别先写「无法核实」
