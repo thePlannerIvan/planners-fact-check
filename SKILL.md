@@ -1,6 +1,6 @@
 ---
 name: planners-fact-check
-description: 统一管理来源台账（source-index/2.1.0 写入与校验）并在独立上下文下核查事实漂移、算错与主体时间单位错配。供 `planners-quali-box`、`planners-quanti-box`、`planners-proposal`、`planners-bypage`、`planners-ppt-hell` 与 `video-manager` 调用（`bypage` 审阅前、`proposal` 主线阶段、`ppt-hell` 改稿后，及独立核对任意手稿与来源）。
+description: 统一管理来源台账（source-index/2.1.0 写入与校验）并在独立上下文下核查事实漂移、算错与主体时间单位错配。供 `planners-quali-box`、`planners-quanti-box`、`planners-proposal`、`planners-bypage`、`planners-board` 与 `video-manager` 调用（`bypage` 审阅前、`proposal` 主线阶段、`planners-board` 改稿后，及独立核对任意手稿与来源）。
 ---
 
 # Planners Fact Check

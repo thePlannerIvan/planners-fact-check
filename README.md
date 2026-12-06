@@ -1,11 +1,9 @@
 # Planners Fact Check
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-2563eb)](LICENSE)
-[![Contract](https://img.shields.io/badge/contract-fact--audit%2F1.1.0-0f766e)](contracts/fact-audit.schema.json)
-[![Source Index](https://img.shields.io/badge/source--index-2.1.0-0369a1)](contracts/source-index.schema.json)
 [![Node](https://img.shields.io/badge/node-%3E%3D20-339933)](https://nodejs.org)
 
-**统一管理来源台账（`source-index/2.1.0`），并在干净的独立上下文里用“冷眼旁观者”核查写好的稿子、PPT 或报告：数字算错了吗？原话断章取义了吗？引用了二手摘要冒充一手事实吗？**
+**写完报告、提案或文章准备交付前，用干净的独立上下文当“冷眼质检员”逐条回查原始资料：有没有漏记未读盲区？有没有把二手摘要当一手实锤？有没有算错百分比、写偏时间或编出资料里不存在的数字？**
 
 > 作者：阿祖不看 TVC（小红书同名）· [demyth.info](https://demyth.info) · [Lawyif@163.com](mailto:Lawyif@163.com)
 
@@ -13,87 +11,94 @@
 
 ## 一句话看懂：它帮你做什么
 
-文章、PPT 或研究报告交付前，最隐蔽、代价最大的错往往是**来源界限不清与事实漂移**：
+让写稿的同一个 AI 自己“顺手检查一下数字对不对”，几乎一定会放水——因为它会用自己刚才编出来的推理逻辑去附和自己。
 
-- 还没读或只抽样读了几页的资料，下游当成了“全量已核”；或者把别人总结的二次摘要（`summary`）静默当成一手依据；
-- 正文里出现了原始资料根本没提过的数字（手误、无来源或临时编造），人工扫读漏过去了；
-- 同比增长、占比、差值明明分子分母对不上，模型却自称“已复算一致”。
-
-**Planners Fact Check** 在公共系统层合并了来源台账与事实核查：一边提供唯一的来源写入 CLI 守住入库可信度，一边用“**四条轻确定性护栏 + 独立核查子代理上下文**”守住交付门禁（`--gate`）：
+**Planners Fact Check** 用“独立核查视角 + 确定性计算复核 + 资料台账护栏”把关最后一道交付门槛：
 
 ```text
-原始资料
-  → 1. source-index.mjs 统一入账（严禁缺省/洗白 provenance，unread 跳过读盘，盲区独立成册）
-  → 2. enumerate-surface.mjs --source-index 预扫指纹 + 抓出未在来源出现的孤儿数字
-  → 3. 独立子代理（不带作者推理）回读来源原文，摊开 derived 分子分母与孤儿数字归类
-  → 4. validate-fact-audit.mjs --gate 硬门禁（校验指纹/孤儿交待/脚本复算/拦死未修错与 summary 证据）
+你的原始资料 + 写好的成品稿件（报告 / PPT 文案 / 长文）
+  → 1. 登记资料台账：标清每份资料的可信度等级与未读盲区，绝不把二手摘要洗白成一手事实
+  → 2. 扫描待核对数字与声明：把所有在原始资料里搜不到的“孤儿数字”统统揪出来
+  → 3. 独立核查员回源对质：不带作者脑补推理，逐条摊开分子分母与原话语境核对
+  → 4. 交付门禁拦错：有未修确认错误、无来源数字或拿二手摘要当依据时，直接阻断放行
 ```
 
-**所属生态位（公共底座）**：为 [Planners Quali Box](https://github.com/thePlannerIvan/planners-quali-box)、[Planners Quanti Box](https://github.com/thePlannerIvan/planners-quanti-box)、[Planners Proposal](https://github.com/thePlannerIvan/planners-proposal)、[Planners Bypage](https://github.com/thePlannerIvan/planners-bypage)、[Planners PPT Hell](https://github.com/thePlannerIvan/planners-ppt-hell) 与 `video-manager` 提供唯一来源台账与事实核查底座；**也支持你随时单独调用**。
+- **不自欺欺人**：核查必须在干净独立的上下文完成，不让写稿时的预设结论污染判断。
+- **不信口头算式**：所有同比、占比、差值等推算数值均交由内置安全算式解析器复算验真。
 
 ---
 
-## 它查什么、不查什么（与别的工具边界）
+## 什么时候选我 vs 选别的 Skill
 
-| 你想检查什么 | 该不该用我 | 核心做法 |
+| 你的当下需求 | 用哪个 Skill | 分工 |
 | --- | --- | --- |
-| 登记来源文件、可信度等级（`primary/secondary/press/summary`）与未读盲区 | **用我 (`source-index.mjs`)** | 唯一 CLI 写入、自动计算 SHA-256（`unread` 跳过）、盖章锚定 `index_sha256` |
-| 数字、引用、时间、主体、分母、限定条件有没有写错/算错 | **用我 (`planners-fact-check`)** | 预扫绑定 + 孤儿数字强制交待 + 脚本算式复算 + 独立子代理整段回源 |
-| 错别字、标点、病句、语感 | 改用 [`editor`](https://github.com/thePlannerIvan/editor) | `editor` 管语言校对与红绿修订页；`fact-check` 专攻**手稿相对于给定原始资料**是否漂移 |
-| 判断“这套商业策略逻辑到底高不高明” | **不适用** | 我只管“来源与事实忠实”，不管“观点好不好” |
-
-### 它怎么保证不自欺欺人？
-
-1. **防造假靠独立上下文**：核查必须由不携带写作推理的独立子代理上下文执行，不让作者自查自批。
-2. **入库不洗白**：`source-index.mjs register` 对非 `unread` 来源强制要求明确传入 `provenance`，绝不默认填入 `primary`；引用 `summary` 作证据在 `--gate` 直接报错。
-3. **不漏孤儿数字、不信口头算式**：所有在来源全文未出现过的数字必须逐条交待；所有 `derived` 数值由脚本内置安全解析器复算验真。
-4. **真交付拦截**：`--gate` 遇到未修正的 `confirmed`、未处理的 `no_source`、缺失 `index_sha256` 或 `surface_sha256` 时直接返回非零退出码阻断交付。
+| 写好了报告/提案/PPT 文案，对照原始资料查数字、引用、时间、口径是否写偏或算错 | **本 Skill (`planners-fact-check`)** | 专注来源登记、孤儿数字排查、算式复算与独立回源核查 |
+| 要检查文章错别字、标点、病句，并把修改建议标到编辑器里逐条点选 | [`editor`](https://github.com/thePlannerIvan/editor) | `editor` 负责中文三层校对与行内修订；事实核查以原始材料对照为准 |
+| 还没写稿，手里有一批原始数据或访谈评论想先做分析 | [`planners-quanti-box`](https://github.com/thePlannerIvan/planners-quanti-box) / [`planners-quali-box`](https://github.com/thePlannerIvan/planners-quali-box) | 分别负责定量与定性分析，内部也会自动调用本工具建来源台账 |
+| 要把商业提案逐页展开并完成审阅后交给画图工作台 | [`planners-bypage`](https://github.com/thePlannerIvan/planners-bypage) | 逐页展开正文，并在交接前调用本工具做独立全面事实审计 |
 
 ---
 
-## 快速开始与安装
+## 30 秒上手与安装
+
+### 方式一：通用 Agent 平台（Claude Code / Codex / Antigravity / Cursor，零插件即用）
+
+**安装提示词（直接发给你的 Agent）**：
+
+```text
+请帮我安装 planners-fact-check Skill：使用 npx skills add 安装 https://github.com/thePlannerIvan/planners-fact-check。
+```
+
+或自己手动在终端运行（需 Node.js 20+，零第三方包依赖）：
 
 ```bash
-npx skills add https://github.com/thePlannerIvan/planners-fact-check --skill planners-fact-check
+npx skills add https://github.com/thePlannerIvan/planners-fact-check --skill planners-fact-check -y
 ```
 
-- **环境要求**：Node.js 20+，零第三方包。**不依赖 DSH**，可在任何运行时使用。
+### 方式二：DSH（DeepSeek Harness 桌面端）用户
+
+如果你使用 DeepSeek Harness（DSH），可以通过一键安装器 [Planners Form](https://github.com/thePlannerIvan/planners-form) 在设置页勾选安装（或在安装 `planners-proposal` / `planners-bypage` / `planners-quali-box` / `planners-quanti-box` / `planners-board` 时一并装好）；本 Skill 纯在对话与终端运行，不依赖侧栏插件，非 DSH 环境功能完全一致。
+
+### 装完怎么对 AI 开口？（直接复制）
+
+```text
+用 $planners-fact-check 对照 raw/ 目录里的原始研报，核查一下 deliverable.md 里的全部数字、占比、时间线和引用出处，列出算错、无来源或断章取义的地方。
+```
 
 ---
 
 <details>
-<summary>开发者说明：命令行用法、目录结构与回归测试（普通用户可忽略）</summary>
+<summary>开发者说明：CLI、契约细节、目录结构与测试（普通用户可忽略）</summary>
 
-### 最小 CLI 工作流
+### 契约与最小 CLI 工作流
+
+- 来源台账契约：`contracts/source-index.schema.json`（`source-index/2.1.0`）
+- 事实核查契约：`contracts/fact-audit.schema.json`（`fact-audit/1.1.0`）
 
 ```bash
-# 1. 初始化并登记来源台账
+# 1. 初始化并登记来源台账（非 unread 来源须明确声明 provenance：primary / secondary / press / summary）
 node scripts/source-index.mjs init work/source-index.json --source-root ../raw
 node scripts/source-index.mjs register work/source-index.json \
   --id src-report --path report.md --kind document --role "主调研报告" --provenance primary --stamp
 
-# 2. 枚举核对地图并捕获孤儿数字
+# 2. 枚举核对地图并捕获未在来源全文出现的孤儿数字
 node scripts/enumerate-surface.mjs deliverable.md --source-index work/source-index.json --out work/surface.json
 
-# 3. 独立上下文核查写 work/fact-audit.json (fact-audit/1.1.0)
+# 3. 由独立上下文核查后产出 work/fact-audit.json
 
-# 4. 交付门禁检查
+# 4. 交付门禁检查（校验指纹、孤儿数字交待、derived 算式复算、拦截未修 confirmed/no_source/summary 证据）
 node scripts/validate-fact-audit.mjs work/fact-audit.json --gate --surface work/surface.json
 ```
 
-### 自检与目录结构
-
-```bash
-node evals/run.mjs
-```
+### 目录结构
 
 ```text
 planners-fact-check/
 ├── SKILL.md
 ├── GOTCHAS.md
 ├── contracts/
-│   ├── source-index.schema.json        # 来源台账契约（source-index/2.1.0）
-│   └── fact-audit.schema.json          # 事实核查契约（fact-audit/1.1.0）
+│   ├── source-index.schema.json        # source-index/2.1.0 契约
+│   └── fact-audit.schema.json          # fact-audit/1.1.0 契约
 ├── scripts/
 │   ├── lib/
 │   │   ├── schema-validate.mjs         # 共享 JSON Schema 校验核
@@ -105,11 +110,17 @@ planners-fact-check/
 │   └── validate-fact-audit.mjs         # 核查校验器 + --gate 交付门
 ├── evals/
 │   ├── run.mjs                         # 总回归入口
-│   ├── source-index.mjs                # 来源台账契约与坏样例回归
-│   ├── source-index-cli.mjs            # 来源台账写入 CLI TDD 回归
-│   └── guardrails.mjs                  # 四条轻护栏 TDD 回归
+│   ├── source-index.mjs                # 台账契约回归
+│   ├── source-index-cli.mjs            # 台账 CLI 回归
+│   └── guardrails.mjs                  # 四条轻护栏回归
 └── references/
     └── architecture.md                 # 模块表、调用缝与护栏设计
+```
+
+### 回归测试
+
+```bash
+node evals/run.mjs
 ```
 
 </details>
@@ -121,3 +132,15 @@ planners-fact-check/
 - **许可协议**：以 [AGPL-3.0-only](LICENSE) 发布，可商业使用，修改版或通过网络提供的服务须公开对应源码。
 - **署名边界**：核查与台账产物默认不写入任何作者品牌字段；开源署名见 [NOTICE](NOTICE)，名称使用边界见 [TRADEMARK.md](TRADEMARK.md)。
 - **商业支持**：私有部署、企业审计流定制或闭源授权，请联系 `Lawyif@163.com` 或访问 [demyth.info](https://demyth.info)，详见 [COMMERCIAL.md](COMMERCIAL.md)。
+
+## 相关项目
+
+- [Planners Quali Box](https://github.com/thePlannerIvan/planners-quali-box) —— 访谈、评论与文本语料的定性研究
+- [Planners Quanti Box](https://github.com/thePlannerIvan/planners-quanti-box) —— 结构化表格与经营数据的定量决策分析
+- [Planners Proposal](https://github.com/thePlannerIvan/planners-proposal) —— 商业提案策略共创与 Storyline 工作台
+- [Planners Bypage](https://github.com/thePlannerIvan/planners-bypage) —— 逐页 PPT 文案、配图与核查工作台
+- [Planners Board](https://github.com/thePlannerIvan/planners-board) —— SVG / PPTX 制作与看图返修工作台
+
+## English Summary
+
+Planners Fact Check pairs a canonical source-ledger manager with an isolated-context fact auditor. Before final delivery, it inventories source provenance and blind spots, flags orphan numbers absent from raw sources, deterministically recomputes derived math, and enforces a strict `--gate` check against unverified claims or secondary summaries.

@@ -43,7 +43,7 @@
 |---|---|---|
 | 来源写入接口 | `quali` / `quanti` / `proposal` / `bypage` / `video-manager` → 本模块 | 调用 `scripts/source-index.mjs` 写入并 `--stamp` `source-index/2.1.0` |
 | 核查输入 | 调用方 → 独立核查子代理 | 仅提供：本 Skill 路径、成品绝对路径、`source-index.json` 绝对路径、输出路径 |
-| 核查输出 | 独立核查子代理 → 调用方 / `ppt-hell` | 通过 `--gate` 的 `fact-audit.json`（`fact-audit/1.1.0`，过渡期兼容 `1.0.0`） |
+| 核查输出 | 独立核查子代理 → 调用方 / `planners-board` | 通过 `--gate` 的 `fact-audit.json`（`fact-audit/1.1.0`，过渡期兼容 `1.0.0`） |
 | 与 claim 审计边界 | `planners-quali-box` `claim-ledger` ↔ 本模块 | claim 审计问“解释是否成立”；事实核查问“展示出的数字/引文/口径是否属实” |
 | 与审阅内核边界 | 本模块 ↔ `planners-review-core` | 本模块只管台账、核查产物与 `--gate` 放行；页面呈现与批注流转归审阅面 |
 

@@ -114,11 +114,11 @@ export function runGuardrailEvals({ ok, bad }) {
       bad(`orphan detection 异常：unmatched=${JSON.stringify(r.out?.unmatched_in_sources)} skipped=${JSON.stringify(r.out?.source_index)}`);
     }
 
-    // YAML frontmatter (contract: planners-doc/2) and <!-- b:... --> anchors must not leak as orphan facts
+    // YAML frontmatter (format: 纯净 Markdown 稿) and <!-- b:... --> anchors must not leak as orphan facts
     const fmArtifact = join(work, 'fm-doc.md');
     writeFileSync(
       fmArtifact,
-      '---\ncontract: planners-doc/2\ndoc: by-page\nproject: AnchorSkipTest\n---\n\n# 一、销量 <!-- b:9912ab -->\n\n2024 年销量 1200 台。 <!-- b:884412 -->\n',
+      '---\nformat: 纯净 Markdown 稿\nversion: 2\ndoc: by-page\nproject: AnchorSkipTest\n---\n\n# 一、销量 <!-- b:9912ab -->\n\n2024 年销量 1200 台。 <!-- b:884412 -->\n',
       'utf8',
     );
     const fmRes = runNode(ENUM, [fmArtifact, '--source-index', idxPath]);
@@ -130,7 +130,7 @@ export function runGuardrailEvals({ ok, bad }) {
       && !fmSurfaces.includes('9912')
       && !fmSurfaces.includes('884412')
     ) {
-      ok('护栏 1+2：YAML 文档头（planners-doc/2）与 <!-- b:... --> 锚点不误报为事实或孤儿数字');
+      ok('护栏 1+2：YAML 文档头（纯净 Markdown 稿）与 <!-- b:... --> 锚点不误报为事实或孤儿数字');
     } else {
       bad(`YAML/锚点跳过异常：surfaces=${JSON.stringify(fmSurfaces)} unmatched=${JSON.stringify(fmRes.out?.unmatched_in_sources)}`);
     }
@@ -405,7 +405,7 @@ export function runGuardrailEvals({ ok, bad }) {
 
     const pureMd = [
       '---',
-      'contract: planners-doc/2',
+      'format: 纯净 Markdown 稿',
       'doc: by-page',
       '---',
       '',
@@ -429,7 +429,7 @@ export function runGuardrailEvals({ ok, bad }) {
 
     const anchoredMd = [
       '---',
-      'contract: planners-doc/2',
+      'format: 纯净 Markdown 稿',
       'doc: by-page',
       '---',
       '',
