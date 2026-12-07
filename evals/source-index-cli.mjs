@@ -7,12 +7,11 @@ import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '..');
-const CLI = join(ROOT, 'scripts', 'source-index.mjs');
-const VALIDATOR = join(ROOT, 'scripts', 'validate-source-index.mjs');
+const FACT_CHECK = join(ROOT, 'scripts', 'fact-check.mjs');
 const sha = (buf) => createHash('sha256').update(buf).digest('hex');
 
 function runCli(args, { input, cwd } = {}) {
-  const r = spawnSync(process.execPath, [CLI, ...args], {
+  const r = spawnSync(process.execPath, [FACT_CHECK, 'ledger', ...args], {
     encoding: 'utf8',
     ...(input !== undefined ? { input } : {}),
     ...(cwd !== undefined ? { cwd } : {}),
@@ -194,49 +193,51 @@ export async function runSourceIndexCliEvals({ ok, bad }) {
     const idxPath = join(work, 'source-index.json');
     runCli(['init', idxPath, '--source-root', 'raw']);
 
-    // partial without reason/impact fails --stamp because blind_spots missing
-    const partialNoStamp = runCli([
+    // partial without gap-scope/reason/impact fails immediately at register (even without --stamp)
+    const partialMissingGap = runCli([
       'register', idxPath, '--id', 'src-pdf', '--path', 'deck.pdf', '--kind', 'document',
       '--role', '行业报告', '--provenance', 'primary',
       '--mode', 'audit_companion', '--audit-path', 'audit/deck.txt',
       '--audit-method', 'pdftotext-layout', '--anchor-marks', '=== PAGE n ===',
-      '--coverage', 'partial', '--scope', '仅前 5 页', '--counts', '{"pages":5}', '--stamp',
+      '--coverage', 'partial', '--read-scope', '仅前 5 页', '--counts', '{"pages":5}',
     ]);
-    if (partialNoStamp.code !== 0 && partialNoStamp.out?.errors?.some((e) => e.code === 'blind_spot_missing')) {
-      ok('register partial 缺盲区时 --stamp 拒绝盖章并报 blind_spot_missing');
+    if (partialMissingGap.code !== 0 && partialMissingGap.stderr.includes('--gap-scope')) {
+      ok('register partial 缺 --gap-scope/--reason/--impact 时无条件立即拒收');
     } else {
-      bad(`register partial --stamp 异常：code=${partialNoStamp.code} stdout=${partialNoStamp.stdout}`);
+      bad(`register partial 无条件校验异常：code=${partialMissingGap.code} stderr=${partialMissingGap.stderr}`);
     }
 
-    // register without --stamp then add blind-spot --stamp
+    // register partial with full required fields, then add an extra blind-spot via blind-spot subcommand
     const regPartial = runCli([
       'register', idxPath, '--id', 'src-pdf', '--path', 'deck.pdf', '--kind', 'document',
       '--role', '行业报告', '--provenance', 'primary',
       '--mode', 'audit_companion', '--audit-path', 'audit/deck.txt',
       '--audit-method', 'pdftotext-layout', '--anchor-marks', '=== PAGE n ===',
-      '--coverage', 'partial', '--scope', '仅前 5 页', '--counts', '{"pages":5}',
+      '--coverage', 'partial', '--read-scope', '仅前 5 页', '--gap-scope', '第 6-20 页',
+      '--reason', '附录扫描模糊', '--impact', '区域分拆不可核对', '--counts', '{"pages":5}',
     ]);
-    if (regPartial.code === 0) ok('register partial 先登记来源（待补盲区）');
+    if (regPartial.code === 0) ok('register partial 齐备 read-scope/gap-scope/reason/impact 时正常登记');
     else bad(`register partial 失败：${regPartial.stderr}`);
 
-    const badBs = runCli(['blind-spot', idxPath, '--source-id', 'src-missing', '--scope', 'a', '--reason', 'b', '--impact', 'c']);
+    const badBs = runCli(['blind-spot', idxPath, '--source-id', 'src-missing', '--gap-scope', 'a', '--reason', 'b', '--impact', 'c']);
     if (badBs.code !== 0 && badBs.stderr.includes('不存在')) ok('blind-spot 指向不存在 source-id 时拒绝');
     else bad(`blind-spot 指向不存在 source-id 未按预期拦下：${badBs.stderr}`);
 
     const okBs = runCli([
       'blind-spot', idxPath, '--source-id', 'src-pdf',
-      '--scope', '第 6-20 页', '--reason', '附录扫描模糊', '--impact', '区域分拆不可核对', '--stamp',
+      '--gap-scope', '第 6-20 页', '--reason', '附录扫描模糊（已复核）', '--impact', '区域分拆不可核对', '--stamp',
     ]);
     const docAfterBs = JSON.parse(readFileSync(idxPath, 'utf8'));
     if (
       okBs.code === 0
       && docAfterBs.blind_spots.length === 1
+      && docAfterBs.blind_spots[0].reason === '附录扫描模糊（已复核）'
       && docAfterBs.sources[0].audit_layer.sha256 === sha(txtCompanion)
       && docAfterBs.sources[0].audit_layer.derived_from_sha256 === sha(pdfPlaceholder)
       && docAfterBs.sources[0].coverage.counts.pages === 5
       && docAfterBs.index_sha256
     ) {
-      ok('blind-spot 补齐盲区并 --stamp 成功，audit_companion 哈希绑定准确');
+      ok('blind-spot 更新同源盲区并 --stamp 成功，audit_companion 哈希绑定准确');
     } else {
       bad(`blind-spot + stamp 异常：code=${okBs.code} stderr=${okBs.stderr} stdout=${okBs.stdout}`);
     }
@@ -268,18 +269,24 @@ export async function runSourceIndexCliEvals({ ok, bad }) {
       bad(`validate 子命令异常：code=${validated.code} stdout=${validated.stdout} stderr=${validated.stderr}`);
     }
 
-    // Single-command partial + reason + impact + stamp, and invalid stamp refuses to write index_sha256
+    // Single-command partial + explicit read-scope + gap-scope + reason + impact + stamp, and invalid stamp refuses to write index_sha256
     const oneShotIdx = join(work, 'oneshot-index.json');
     runCli(['init', oneShotIdx, '--source-root', 'raw']);
     const oneShot = runCli([
       'register', oneShotIdx, '--id', 'src-one', '--path', 'data.csv', '--kind', 'workbook',
       '--role', '抽样表', '--provenance', 'primary', '--coverage', 'partial',
-      '--scope', '前 100 行', '--reason', '文件过大', '--impact', '长尾样本缺失',
+      '--read-scope', '前 100 行', '--gap-scope', '第 101 行起长尾记录', '--reason', '文件过大', '--impact', '长尾样本缺失',
       '--counts', '{"rows":100}', '--stamp',
     ]);
     const oneShotDoc = JSON.parse(readFileSync(oneShotIdx, 'utf8'));
-    if (oneShot.code === 0 && oneShotDoc.blind_spots.length === 1 && oneShotDoc.index_sha256) {
-      ok('register partial 同时传入 scope/reason/impact/--stamp 一步自动生成盲区并盖章');
+    if (
+      oneShot.code === 0
+      && oneShotDoc.blind_spots.length === 1
+      && oneShotDoc.blind_spots[0].gap_scope === '第 101 行起长尾记录'
+      && oneShotDoc.sources[0].coverage.read_scope === '前 100 行'
+      && oneShotDoc.index_sha256
+    ) {
+      ok('register partial 同时显式传入 read-scope/gap-scope/reason/impact/--stamp 一步自动生成盲区并盖章');
     } else {
       bad(`oneShot partial 异常：code=${oneShot.code} stderr=${oneShot.stderr} stdout=${oneShot.stdout}`);
     }
@@ -307,8 +314,8 @@ export async function runSourceIndexCliEvals({ ok, bad }) {
     runCli(['init', idxPath, '--source-root', 'raw']);
 
     const results = await Promise.all(
-      Array.from({ length: count }, (_, i) => runScriptAsync(CLI, [
-        'register', idxPath,
+      Array.from({ length: count }, (_, i) => runScriptAsync(FACT_CHECK, [
+        'ledger', 'register', idxPath,
         '--id', `src-${i}`,
         '--path', `src-${i}.md`,
         '--kind', 'document',
@@ -342,7 +349,7 @@ export async function runSourceIndexCliEvals({ ok, bad }) {
       bad(`并发 register 失败：allOk=${allOk} count=${doc?.sources?.length} lockResidual=${lockResidual} valid=${validated?.out?.valid} errors=${JSON.stringify(validated?.out?.errors)} stderrs=${JSON.stringify(results.map((r) => r.stderr).filter(Boolean))}`);
     }
 
-    // Stale-PID lock recovery (both register and validate-source-index --stamp)
+    // Stale-PID lock recovery (both register and ledger validate --stamp)
     const staleLockDir = `${idxPath}.lock`;
     mkdirSync(staleLockDir, { recursive: true });
     writeFileSync(join(staleLockDir, 'owner.json'), JSON.stringify({ pid: 999999, created_at: Date.now() - 60_000 }));
@@ -353,7 +360,7 @@ export async function runSourceIndexCliEvals({ ok, bad }) {
     ]);
     mkdirSync(staleLockDir, { recursive: true });
     writeFileSync(join(staleLockDir, 'owner.json'), JSON.stringify({ pid: 999998, created_at: Date.now() - 60_000 }));
-    const staleStamp = await runScriptAsync(VALIDATOR, [idxPath, '--stamp']);
+    const staleStamp = await runScriptAsync(FACT_CHECK, ['ledger', 'validate', idxPath, '--stamp']);
     const afterStale = JSON.parse(readFileSync(idxPath, 'utf8'));
     if (
       staleReg.code === 0
@@ -367,16 +374,17 @@ export async function runSourceIndexCliEvals({ ok, bad }) {
       bad(`过期锁恢复失败：reg=${staleReg.code}(${staleReg.stderr}) stamp=${staleStamp.code}(${staleStamp.stderr}) lockExists=${existsSync(staleLockDir)}`);
     }
 
-    // Failed --stamp must also release lock
-    const failPartial = runCli([
-      'register', idxPath, '--id', 'src-bad-partial', '--path', 'src-stale.md',
-      '--kind', 'document', '--role', '缺盲区', '--provenance', 'primary',
-      '--coverage', 'partial', '--scope', '前两页', '--stamp',
+    // Failed --stamp (e.g. verified_analysis referencing unknown upstream source) must also release lock
+    const failStamp = runCli([
+      'register', idxPath, '--id', 'src-bad-va', '--path', 'src-stale.md',
+      '--kind', 'document', '--role', '未知上游分析', '--provenance', 'primary',
+      '--mode', 'verified_analysis', '--analysis-artifacts', '["raw/src-stale.md"]',
+      '--derived-from-sources', '["src-nonexistent"]', '--stamp',
     ]);
-    if (failPartial.code !== 0 && !existsSync(staleLockDir)) {
+    if (failStamp.code !== 0 && !existsSync(staleLockDir)) {
       ok('register --stamp 校验失败时正确释放锁目录');
     } else {
-      bad(`register --stamp 失败后锁状态异常：code=${failPartial.code} lockExists=${existsSync(staleLockDir)}`);
+      bad(`register --stamp 失败后锁状态异常：code=${failStamp.code} lockExists=${existsSync(staleLockDir)}`);
     }
   }
 
@@ -409,7 +417,8 @@ export async function runSourceIndexCliEvals({ ok, bad }) {
         role: '抽样材料 B',
         provenance: 'secondary',
         coverage: 'partial',
-        scope: '前两章',
+        read_scope: '前两章',
+        gap_scope: '第三章未整理',
         reason: '第三章未整理',
         impact: '缺失第三章口径',
       },
@@ -553,8 +562,8 @@ export async function runSourceIndexCliEvals({ ok, bad }) {
     runCli(['init', idxPath, '--source-root', 'raw']);
 
     const results = await Promise.all(
-      Array.from({ length: workers }, (_, w) => runScriptAsync(CLI, [
-        'register-batch', idxPath, `--batch-file=${join(work, `batch-${w}.json`)}`, '--stamp',
+      Array.from({ length: workers }, (_, w) => runScriptAsync(FACT_CHECK, [
+        'ledger', 'register-batch', idxPath, `--batch-file=${join(work, `batch-${w}.json`)}`, '--stamp',
       ])),
     );
     const allOk = results.every((r) => r.code === 0);

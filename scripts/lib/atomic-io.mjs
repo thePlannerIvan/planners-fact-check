@@ -106,9 +106,7 @@ export function withFileLock(targetPath, fn, { timeoutMs = 30_000, staleOrphanMs
     }
   }
 
-  try {
-    return fn();
-  } finally {
+  const release = () => {
     try {
       const current = JSON.parse(readFileSync(ownerPath, 'utf8'));
       if (current?.nonce === nonce) {
@@ -117,7 +115,21 @@ export function withFileLock(targetPath, fn, { timeoutMs = 30_000, staleOrphanMs
     } catch {
       // Lock was already reclaimed/removed or belongs to a newer holder without our nonce
     }
+  };
+
+  let result;
+  try {
+    result = fn();
+  } catch (err) {
+    release();
+    throw err;
   }
+
+  if (result && typeof result.then === 'function') {
+    return result.finally(release);
+  }
+  release();
+  return result;
 }
 
 /**

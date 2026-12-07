@@ -12,7 +12,7 @@
 - **行为修正**：只跳过**行首序号占据的字符区间**（`LIST_ORDINAL` 那个 match 的长度），同一行其余数字照抓。
 - **证据**：`evals/run.mjs` 首跑两条失败（漏 120/2024/1200、序号被当事实）。修后全绿。
 - **状态**：已修。
-- **module**：`scripts/enumerate-surface.mjs`
+- **module**：`scripts/lib/surface-core.mjs`
 
 ## 2. 规则先写、样例后补，会骗过自己
 
@@ -30,13 +30,13 @@
 - **行为修正**：补中文数字与成数：`百分之…`、`…成`、`…倍`、`…万/亿`。宁可多列。
 - **证据**：设计漂移样例时发现（不是运行发现）；补规则后断言通过。
 - **状态**：已修（`CJK_NUM`）。
-- **module**：`scripts/enumerate-surface.mjs`
+- **module**：`scripts/lib/surface-core.mjs`
 
 ## 4. 原跨模块重复的 Schema 校验器已收敛为单一公共内核
 
 - **现象**：早期 `planners-source-index` 与 `planners-fact-check` 各自维护一份 `validateNode()`，前者已补 `minimum` 与对象 `additionalProperties`，后者未同步。
 - **原因**：原拆为两个独立目录时跨包 import 会断。
-- **行为修正**：两模块已合并入 `00-system/planners-fact-check`，抽取唯一 `scripts/lib/schema-validate.mjs` 供 `validate-source-index.mjs` 与 `validate-fact-audit.mjs` 共用。
+- **行为修正**：两模块已合并入 `00-system/planners-fact-check`，抽取唯一 `scripts/lib/schema-validate.mjs` 供 `scripts/lib/source-index-core.mjs` 与 `scripts/lib/audit-core.mjs` 共用。
 - **证据**：`scripts/lib/schema-validate.mjs`。
 - **状态**：已合并解决。
 - **module**：`scripts/lib/schema-validate.mjs`
@@ -48,16 +48,16 @@
 - **行为修正**：**地图不是检查的全部**。SKILL.md 与 architecture.md 写明：检查者必须回读来源，把「少写的」当成一等漂移；**不要靠扩充词表解决这一类**。第三次跑测可以只给成品不给地图，单独验证"没有地图时还抓不抓得到"。
 - **证据**：`b2-forward-test/round2` 的执行者主动列出「枚举脚本没指到、我自己读出来的」四处（该报告第 3 节）。
 - **状态**：已写进 `references/architecture.md` 与 SKILL.md 的边界。
-- **module**：`scripts/enumerate-surface.mjs`（能力边界）+ SKILL.md（判据）
+- **module**：`scripts/lib/surface-core.mjs`（能力边界）+ SKILL.md（判据）
 
 ## 6. `class` 判定看整行，会被同行的其它词污染
 
 - **现象**：`2024 年销量 1020 台，同比增长 12%` 里，`2024` 被标成 `derived`（因为整行有「同比」），而它是年份。
 - **原因**：`class_hint` 用整行做匹配。
-- **行为修正**：改成看**这个数字周围的窗口**（±24 字符）；四位数年份（`19xx`/`20xx`）直接判 `non_factual`。
-- **证据**：`round2` 执行者的附带观察第 1 条。
+- **行为修正**：改成看**这个数字周围的窗口**（±24 字符）；四位数年份（`19xx`/`20xx`）直接判 `quoted`（视为须对照来源核实的事实年份，既不被同行「同比/增长」污染成 `derived`，也不被误排成 `non_factual`）。
+- **证据**：`round2` 执行者的附带观察第 1 条与 `evals/run.mjs`（`事实年份归类为 quoted`）。
 - **状态**：已修。
-- **module**：`scripts/enumerate-surface.mjs`
+- **module**：`scripts/lib/surface-core.mjs`（经 `scripts/fact-check.mjs surface` 调用）
 
 ## 7. 同一个词被两条规则各抓一次，去重键没合并
 
@@ -66,7 +66,7 @@
 - **行为修正**：去重键先把引号与空白抹掉再比。
 - **证据**：同一份附带观察第 2 条。
 - **状态**：已修。
-- **module**：`scripts/enumerate-surface.mjs`
+- **module**：`scripts/lib/surface-core.mjs`
 
 ## 8. 契约字段的含义要写「不是什么」，否则会被执行者误用
 
@@ -83,16 +83,16 @@
 - **原因**：门按**内容哈希**比对成品，而不是"文件存在就放行"。
 - **行为修正**：不需要改。记在这里，是因为它是「闸门被真实误用试出来过」的证据 —— 比造一个坏样例更有说服力。
 - **状态**：无需改动（作为闸门有效性的证据留档）。
-- **module**：`scripts/validate-fact-audit.mjs`
+- **module**：`scripts/lib/audit-core.mjs`
 
 ## 10. 旧版门“带着 confirmed 放行”已升级为 1.1.0 硬阻断
 
 - **现象**：早期（`fact-audit/1.0.0`）`b2-real-replay` 里 `--gate` 曾带着 3 条 `confirmed` 放行，仅在输出提示“改完才是可交付”，导致下游仍可能把放行当成“稿件干净”。
 - **原因**：旧版门只检“有没有 `pending`”，不拦截未修正的 `confirmed` 与未处理的 `no_source`。
-- **行为修正**：`fact-audit/1.1.0` 起 `--gate` 对任何 `confirmed`（`confirmed_unresolved`）与 `no_source`（`no_source_unresolved`）一律非零退出码阻断；草稿模式仍可输出 `confirmed` 供作者返修，但只有修正并续检通过后 `--gate` 才放行（`1.0.0` 过渡兼容保留至调用方迁移完成）。
-- **证据**：`b2-real-replay` 回报与 `evals/guardrails.mjs` 护栏 4 测试。
-- **状态**：已升级为 `1.1.0` 硬拦截。
-- **module**：`scripts/validate-fact-audit.mjs` + `SKILL.md`
+- **行为修正**：`fact-audit/1.1.0` 起 `gate` 对任何 `confirmed`（`confirmed_unresolved`）与 `no_source`（`no_source_unresolved`）一律非零退出码阻断，且彻底退役 `fact-audit/1.0.0` 降级通道（硬拒并返回 `retired_fact_audit_contract`）；草稿模式（`audit`）仍可输出 `confirmed` 供作者返修，但只有修正并续检通过后 `gate` 才放行。
+- **证据**：`b2-real-replay` 回报、`evals/guardrails.mjs` 与 `evals/v3-unified-cli.mjs`。
+- **状态**：已升级为 `1.1.0` 唯一强拦截（`1.0.0` 已退役）。
+- **module**：`scripts/lib/audit-core.mjs` + `references/fact-audit.md`
 
 ## 11. 读不到来源时，先去找能力，别先写「无法核实」
 

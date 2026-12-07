@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '..');
-const VALIDATOR = join(ROOT, 'scripts', 'validate-source-index.mjs');
+const FACT_CHECK = join(ROOT, 'scripts', 'fact-check.mjs');
 const sha = (buf) => createHash('sha256').update(buf).digest('hex');
 
 export function runSourceIndexEvals({ ok, bad }) {
@@ -16,7 +16,7 @@ export function runSourceIndexEvals({ ok, bad }) {
   let structural = 0;
 
   function run(dir, args = []) {
-    const r = spawnSync(process.execPath, [VALIDATOR, join(dir, 'source-index.json'), ...args], { encoding: 'utf8' });
+    const r = spawnSync(process.execPath, [FACT_CHECK, 'ledger', 'validate', join(dir, 'source-index.json'), ...args], { encoding: 'utf8' });
     let parsed = null;
     try {
       parsed = JSON.parse(r.stdout);

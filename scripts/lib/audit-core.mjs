@@ -1,48 +1,31 @@
-#!/usr/bin/env node
 /**
- * 事实核查的唯一校验器 + 交付门（fact-audit/1.1.0，兼容 1.0.0 过渡）。
- *
- * 用法：
- *   node validate-fact-audit.mjs <fact-audit.json> [--gate] [--surface <surface.json>] [--strict] [--text]
- *
- * 两种模式：
- *   默认       结构、哈希、算式复算与证据引用检查（草稿阶段允许 pending / confirmed / no_source）
- *   --gate     交付门：强制绑定 surface 与 index_sha256、逐条交待孤儿数字、脚本复算 derived、
- *              拦截 pending / confirmed / no_source / 非法或 summary 证据引用
+ * 事实核查校验（audit）与交付硬门禁（gate）核心深模块（fact-audit/1.1.0）。
  */
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { verifyDerivedCheck } from './lib/derived-calc.mjs';
-import { computeIndexSha256, hashArtifactFile, isBlank, sha256File } from './lib/json-hash.mjs';
-import { validateSchema } from './lib/schema-validate.mjs';
+import { cliFail, parseStrictArgs, strFlag } from './cli-args.mjs';
+import { verifyDerivedCheck } from './derived-calc.mjs';
+import { computeIndexSha256, isBlank, sha256FileStream } from './json-hash.mjs';
+import { validateSchema } from './schema-validate.mjs';
+import { isSkippedCoverage, validateSourceIndexDoc } from './source-index-core.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const SCHEMA_PATH = resolve(HERE, '..', 'contracts', 'fact-audit.schema.json');
+export const FACT_AUDIT_SCHEMA_PATH = resolve(HERE, '..', '..', 'contracts', 'fact-audit.schema.json');
 const NUMBER_RE = /\d[\d,]*(?:\.\d+)?/g;
 
-function parseArgs(argv) {
-  let text = false;
-  let gate = false;
-  let strict = false;
-  let surfaceArg = null;
-  let file = null;
-  for (let i = 0; i < argv.length; i += 1) {
-    const a = argv[i];
-    if (a === '--text') text = true;
-    else if (a === '--gate') gate = true;
-    else if (a === '--strict') strict = true;
-    else if (a === '--surface') {
-      const val = argv[++i];
-      if (!val || val.startsWith('--')) {
-        console.error('--surface 缺少文件路径参数');
-        process.exit(2);
-      }
-      surfaceArg = val;
-    } else if (!a.startsWith('--') && !file) file = a;
-  }
-  return { text, gate, strict, surfaceArg, file };
-}
+export const AUDIT_HELP = `用法：
+  node fact-check.mjs audit <fact-audit.json> [--surface <surface.json>] [--text]
+
+校验 fact-audit/1.1.0 结构、绑定哈希、来源台账与算式复算（草稿阶段允许 pending / confirmed 供作者返修）。
+`;
+
+export const GATE_HELP = `用法：
+  node fact-check.mjs gate <fact-audit.json> [--surface <surface.json>] [--text]
+
+执行 fact-audit/1.1.0 交付硬门禁：连带全量校验来源台账、强制绑定预扫清单、逐条交待孤儿数字（含中文成数）、
+脚本复算全部 derived 算式、拦截未解 pending / confirmed / no_source 与 summary 引用。
+`;
 
 function numericTokens(text) {
   const out = new Set();
@@ -52,22 +35,19 @@ function numericTokens(text) {
   return out;
 }
 
-function checkArtifact(doc, auditDir, gate, err, warn, { strictMode = false } = {}) {
+async function checkArtifact(doc, auditDir, gate, err, warn) {
   const artifactPath = resolve(auditDir, doc.artifact.path);
   if (existsSync(artifactPath) && statSync(artifactPath).isFile()) {
-    const cleanHash = hashArtifactFile(artifactPath);
-    if (cleanHash !== doc.artifact.sha256) {
-      const rawHash = sha256File(artifactPath);
-      if (!(!strictMode && rawHash === doc.artifact.sha256)) {
-        err('artifact_changed', `成品在核查之后被改过：${doc.artifact.path} —— 这份核查结论不适用于它现在的样子`);
-      }
+    const actualHash = await sha256FileStream(artifactPath);
+    if (actualHash !== doc.artifact.sha256) {
+      err('artifact_changed', `成品在核查之后被改过：${doc.artifact.path} —— 这份核查结论不适用于它现在的样子`);
     }
   } else {
     (gate ? err : warn)('artifact_absent', `成品不在磁盘上：${doc.artifact.path}`);
   }
 }
 
-function checkSourceIndex(doc, auditDir, { gate, strictMode }, err, warn) {
+async function checkSourceIndex(doc, auditDir, { gate }, err, warn) {
   const srcPath = resolve(auditDir, doc.source_index.path);
   if (!existsSync(srcPath) || !statSync(srcPath).isFile()) {
     (gate ? err : warn)('source_index_absent', `来源索引不在磁盘上：${doc.source_index.path}`);
@@ -80,12 +60,27 @@ function checkSourceIndex(doc, auditDir, { gate, strictMode }, err, warn) {
     (gate ? err : warn)('source_index_unreadable', `来源索引读不了（${e.message}）：${doc.source_index.path}`);
     return null;
   }
-  if (!['source-index/2.1.0', 'source-index/2.0.0'].includes(src.contract_version) || !Array.isArray(src.sources)) {
-    err('source_index_invalid', '来源索引必须为 source-index/2.1.0（或兼容 2.0.0）且包含 sources');
+
+  // 直接调用统一来源台账校验核心，拦截空来源、缺 provenance、缺盲区、脏哈希与非法 verified_analysis
+  const idxVal = await validateSourceIndexDoc(src, dirname(srcPath), { strictFiles: false, stamp: false });
+  if (!idxVal.valid) {
+    const detail = idxVal.errors.map((e) => `${e.code}: ${e.message}`).join('；');
+    err('source_index_invalid', `来源台账校验未通过（${doc.source_index.path}）：${detail}`);
     return null;
   }
-  if (strictMode && gate && isBlank(doc.source_index.index_sha256)) {
-    err('index_sha256_required', 'fact-audit/1.1.0 在 --gate 下必须提供非空的 source_index.index_sha256');
+  if (gate && src.contract_version !== 'source-index/2.1.0') {
+    const missingProv = (src.sources || []).filter((s) => !isSkippedCoverage(s.coverage?.status) && isBlank(s.provenance));
+    if (missingProv.length > 0) {
+      err(
+        'source_index_invalid',
+        `交付门禁要求来源台账登记 provenance（${missingProv.map((s) => s.source_id).join(', ')} 缺失 provenance）`,
+      );
+      return null;
+    }
+  }
+
+  if (gate && isBlank(doc.source_index.index_sha256)) {
+    err('index_sha256_required', 'fact-audit/1.1.0 在 gate 下必须提供非空的 source_index.index_sha256');
   }
   if (doc.source_index.index_sha256) {
     if (src.index_sha256 !== doc.source_index.index_sha256) {
@@ -94,7 +89,7 @@ function checkSourceIndex(doc, auditDir, { gate, strictMode }, err, warn) {
       err('source_index_changed', '来源索引内容已改动但未重新盖章，需要重新盖章并续检');
     }
   }
-  const identity = (b) => JSON.stringify([b.source_id ?? null, b.scope, b.reason, b.impact]);
+  const identity = (b) => JSON.stringify([b.source_id ?? null, b.gap_scope ?? b.scope, b.reason, b.impact]);
   const expected = (src.blind_spots || []).map(identity);
   const got = new Set((doc.blind_spots || []).map(identity));
   for (const key of expected) {
@@ -106,20 +101,30 @@ function checkSourceIndex(doc, auditDir, { gate, strictMode }, err, warn) {
   return src;
 }
 
+function suspectMatchesOrphanSurface(suspectSurface, orphan) {
+  const normU = String(orphan.surface).replace(/,/g, '');
+  if (numericTokens(suspectSurface).has(normU)) return true;
+  const compactU = normU.replace(/\s+/g, '');
+  if (compactU && /[^\d.,]/.test(compactU)) {
+    const compactS = String(suspectSurface || '').replace(/\s+/g, '');
+    if (compactS.includes(compactU)) return true;
+  }
+  return false;
+}
+
 function reconcileOrphans(unmatchedList, suspects, err) {
   const usedUnpinned = new Set();
   for (const u of unmatchedList) {
-    const normU = String(u.surface).replace(/,/g, '');
     let matched = suspects.find((s) => s.surface_id === u.id || s.id === u.id);
     if (!matched) {
       matched = suspects.find(
-        (s) => s.location?.line === u.line && numericTokens(s.surface).has(normU),
+        (s) => s.location?.line === u.line && suspectMatchesOrphanSurface(s.surface, u),
       );
     }
     if (!matched) {
       const idx = suspects.findIndex(
         (s, i) => !usedUnpinned.has(i) && (s.location?.line === undefined || s.location?.line === null)
-          && numericTokens(s.surface).has(normU),
+          && suspectMatchesOrphanSurface(s.surface, u),
       );
       if (idx >= 0) {
         usedUnpinned.add(idx);
@@ -142,9 +147,9 @@ function reconcileOrphans(unmatchedList, suspects, err) {
   }
 }
 
-function checkSurface(doc, auditDir, { surfaceArg, gate, strictMode }, err, warn) {
+function checkSurface(doc, auditDir, { surfaceArg, gate, srcDoc }, err, warn) {
   const hasSurfaceField = Boolean(doc.surface && !isBlank(doc.surface.sha256));
-  if (strictMode && !hasSurfaceField) {
+  if (!hasSurfaceField) {
     err('surface_required', 'fact-audit/1.1.0 必须绑定预扫清单 surface.sha256');
   }
 
@@ -164,8 +169,8 @@ function checkSurface(doc, auditDir, { surfaceArg, gate, strictMode }, err, warn
   }
 
   if (!surfPath) {
-    if (strictMode && gate) {
-      err('surface_file_required', 'fact-audit/1.1.0 在 --gate 下必须提供可读取的 surface.path 或 --surface <surface.json> 以校验预扫清单与孤儿数字交待');
+    if (gate) {
+      err('surface_file_required', 'fact-audit/1.1.0 在 gate 下必须提供可读取的 surface.path 或 --surface <surface.json> 以校验预扫清单与孤儿数字交待');
     }
     if (gate && Array.isArray(doc.surface?.unmatched_ids) && doc.surface.unmatched_ids.length > 0) {
       const suspects = doc.suspects || [];
@@ -194,6 +199,19 @@ function checkSurface(doc, auditDir, { surfaceArg, gate, strictMode }, err, warn
   if (surfDoc.artifact?.sha256 !== doc.artifact.sha256) {
     err('surface_artifact_mismatch', '预扫清单绑定的成品哈希与 fact-audit.artifact.sha256 不一致，需重新预扫');
   }
+  const surfIndexSha = surfDoc.source_index?.index_sha256 ?? null;
+  const auditIndexSha = doc.source_index?.index_sha256 ?? null;
+  const diskIndexSha = srcDoc?.index_sha256 ?? null;
+  if (
+    (auditIndexSha && surfIndexSha !== auditIndexSha)
+    || (diskIndexSha && surfIndexSha !== diskIndexSha)
+    || (surfIndexSha && srcDoc && surfIndexSha !== diskIndexSha)
+  ) {
+    err(
+      'surface_source_index_mismatch',
+      `预扫清单绑定的来源索引哈希（${surfIndexSha ?? 'null'}）与当前来源台账（${diskIndexSha ?? auditIndexSha ?? 'null'}）不一致，需基于最新 source-index.json 重新预扫`,
+    );
+  }
   if (
     doc.surface?.unmatched_count !== undefined
     && doc.surface?.unmatched_count !== null
@@ -202,14 +220,14 @@ function checkSurface(doc, auditDir, { surfaceArg, gate, strictMode }, err, warn
   ) {
     err('surface_unmatched_count_mismatch', `surface.unmatched_count（${doc.surface.unmatched_count}）与预扫清单（${surfDoc.unmatched_in_sources.length}）不一致`);
   }
-  if (strictMode && gate && !Array.isArray(surfDoc.unmatched_in_sources)) {
-    err('surface_unmatched_missing', '预扫清单缺少 unmatched_in_sources —— enumerate-surface.mjs 必须携带 --source-index 运行以启用孤儿数字核对');
+  if (gate && !Array.isArray(surfDoc.unmatched_in_sources)) {
+    err('surface_unmatched_missing', '预扫清单缺少 unmatched_in_sources —— surface 必须携带 --source-index 运行以启用孤儿数字核对');
   } else if (gate && Array.isArray(surfDoc.unmatched_in_sources) && surfDoc.unmatched_in_sources.length > 0) {
     reconcileOrphans(surfDoc.unmatched_in_sources, doc.suspects || [], err);
   }
 }
 
-function checkSuspects(doc, srcDoc, { gate, strictMode }, err, warn) {
+function checkSuspects(doc, srcDoc, { gate }, err, warn) {
   const sourcesById = srcDoc && Array.isArray(srcDoc.sources)
     ? new Map(srcDoc.sources.map((s) => [s.source_id, s]))
     : null;
@@ -226,10 +244,8 @@ function checkSuspects(doc, srcDoc, { gate, strictMode }, err, warn) {
       }
     }
 
-    if (s.class === 'derived' && (strictMode || s.check)) {
-      verifyDerivedCheck(s, where, { strictCheckRequired: gate && strictMode, err, warn });
-    } else if (gate && s.class === 'derived' && !s.check) {
-      warn('derived_without_check', `${where} 是算出来的，但没把分子/分母/口径摊开`);
+    if (s.class === 'derived') {
+      verifyDerivedCheck(s, where, { strictCheckRequired: gate, err, warn });
     }
 
     if (!gate) return;
@@ -245,54 +261,60 @@ function checkSuspects(doc, srcDoc, { gate, strictMode }, err, warn) {
     if (s.verdict === 'confirmed' && !s.evidence && s.class !== 'planned' && s.class !== 'non_factual') {
       warn('confirmed_without_evidence', `${where} 判为要改，但没有指向来源证据`);
     }
-    if (strictMode) {
-      if (s.verdict === 'confirmed') err('confirmed_unresolved', `${where} 存在已确认错误未修正：${s.surface}`);
-      if (s.verdict === 'no_source') err('no_source_unresolved', `${where} 存在无来源依据项未处理：${s.surface}`);
-    }
+    if (s.verdict === 'confirmed') err('confirmed_unresolved', `${where} 存在已确认错误未修正：${s.surface}`);
+    if (s.verdict === 'no_source') err('no_source_unresolved', `${where} 存在无来源依据项未处理：${s.surface}`);
   });
 }
 
-function finish(text, gate, doc, errors, warnings) {
+function formatAuditResult(text, gate, doc, errors, warnings) {
   const fatal = errors.length > 0;
   if (text) {
-    for (const w of warnings) console.log(`WARN  [${w.code}] ${w.message}`);
-    for (const e of errors) console.log(`ERROR [${e.code}] ${e.message}`);
-    const n = (doc.suspects || []).length;
-    const toFix = (doc.suspects || []).filter((s) => s.verdict === 'confirmed').length;
-    const tail = `共 ${n} 条疑点` + (gate && toFix ? `；其中 **${toFix} 条判为要改** —— 改完才是可交付` : '');
-    console.log(fatal
+    const lines = [];
+    for (const w of warnings) lines.push(`WARN  [${w.code}] ${w.message}`);
+    for (const e of errors) lines.push(`ERROR [${e.code}] ${e.message}`);
+    const n = (doc?.suspects || []).length;
+    const toFix = (doc?.suspects || []).filter((s) => s.verdict === 'confirmed').length;
+    const tail = `共 ${n} 条疑点` + (gate && toFix ? `；其中 ${toFix} 条判为要改` : '');
+    lines.push(fatal
       ? `\n${gate ? '交付门不放行' : '不合规'}：${errors.length} 个错误、${warnings.length} 个警告（${tail}）`
-      : `\n${gate ? '交付门放行（都裁定过，不等于没问题）' : '合规'}：${warnings.length} 个警告（${tail}）`);
-  } else {
-    console.log(JSON.stringify({
+      : `\n${gate ? '交付门放行' : '合规'}：${warnings.length} 个警告（${tail}）`);
+    return { code: fatal ? 1 : 0, stdout: lines.join('\n') };
+  }
+  return {
+    code: fatal ? 1 : 0,
+    stdout: JSON.stringify({
       valid: !fatal,
       gate,
       errors,
       warnings,
-      suspects: (doc.suspects || []).length,
-      confirmed: (doc.suspects || []).filter((s) => s.verdict === 'confirmed').length,
-    }, null, 2));
-  }
-  process.exit(fatal ? 1 : 0);
+      suspects: (doc?.suspects || []).length,
+      confirmed: (doc?.suspects || []).filter((s) => s.verdict === 'confirmed').length,
+    }, null, 2),
+  };
 }
 
-function main() {
-  const { text, gate, strict, surfaceArg, file } = parseArgs(process.argv.slice(2));
+export async function runAuditOrGateCommand(argv, { gate = false } = {}) {
+  const parsed = parseStrictArgs(argv, {
+    booleans: ['--text'],
+    values: ['--surface'],
+  });
+  if (parsed.help) return { code: 0, stdout: (gate ? GATE_HELP : AUDIT_HELP).trimEnd() };
+  const file = parsed.positionals[0];
   if (!file) {
-    console.error('用法：node validate-fact-audit.mjs <fact-audit.json> [--gate] [--surface <surface.json>] [--strict] [--text]');
-    process.exit(2);
+    cliFail(`用法：node fact-check.mjs ${gate ? 'gate' : 'audit'} <fact-audit.json> [--surface <surface.json>] [--text]`);
   }
   const abs = resolve(file);
-  if (!existsSync(abs)) {
-    console.error(`找不到文件：${abs}`);
-    process.exit(2);
+  if (!existsSync(abs) || !statSync(abs).isFile()) {
+    cliFail(`找不到文件：${abs}`);
   }
+  const text = Boolean(parsed.flags['--text']);
+  const surfaceArg = strFlag(parsed.flags, '--surface') ?? null;
+
   let doc;
   try {
     doc = JSON.parse(readFileSync(abs, 'utf8'));
   } catch (e) {
-    console.error(`不是合法 JSON：${e.message}`);
-    process.exit(2);
+    cliFail(`不是合法 JSON：${e.message}`);
   }
 
   const errors = [];
@@ -300,26 +322,31 @@ function main() {
   const err = (code, message) => errors.push({ code, message });
   const warn = (code, message) => warnings.push({ code, message });
 
-  validateSchema(doc, JSON.parse(readFileSync(SCHEMA_PATH, 'utf8')), err, '$');
-  if (errors.length) return finish(text, gate, doc, errors, warnings);
+  if (doc && typeof doc === 'object' && doc.contract_version === 'fact-audit/1.0.0') {
+    err('retired_fact_audit_contract', 'fact-audit/1.0.0 已彻底退役，禁止降级绕过四条护栏；请使用 fact-audit/1.1.0');
+    return formatAuditResult(text, gate, doc, errors, warnings);
+  }
 
-  const strictMode = doc.contract_version === 'fact-audit/1.1.0' || strict;
-  if (!strictMode) {
-    warn('legacy_fact_audit_contract', '契约是 fact-audit/1.0.0（过渡兼容模式）：未强制 v3 四条硬护栏；新核查请使用 fact-audit/1.1.0');
+  validateSchema(doc, JSON.parse(readFileSync(FACT_AUDIT_SCHEMA_PATH, 'utf8')), err, '$');
+  if (errors.length) return formatAuditResult(text, gate, doc, errors, warnings);
+
+  for (let i = 0; i < (doc.blind_spots || []).length; i += 1) {
+    const b = doc.blind_spots[i];
+    if (isBlank(b.gap_scope ?? b.scope)) {
+      err('blind_spot_gap_scope_required', `blind_spots[${i}] 缺少非空的 gap_scope`);
+    }
   }
 
   const auditDir = dirname(abs);
-  checkArtifact(doc, auditDir, gate, err, warn, { strictMode });
-  const srcDoc = checkSourceIndex(doc, auditDir, { gate, strictMode }, err, warn);
-  checkSurface(doc, auditDir, { surfaceArg, gate, strictMode }, err, warn);
-  checkSuspects(doc, srcDoc, { gate, strictMode }, err, warn);
+  await checkArtifact(doc, auditDir, gate, err, warn);
+  const srcDoc = await checkSourceIndex(doc, auditDir, { gate }, err, warn);
+  checkSurface(doc, auditDir, { surfaceArg, gate, srcDoc }, err, warn);
+  checkSuspects(doc, srcDoc, { gate }, err, warn);
 
   if (!gate) {
     const pending = (doc.suspects || []).filter((s) => s.verdict === 'pending').length;
-    if (pending) warn('pending_in_draft', `草稿里还有 ${pending} 条未裁定（--gate 时会拦）`);
+    if (pending) warn('pending_in_draft', `草稿里还有 ${pending} 条未裁定（gate 时会拦）`);
   }
 
-  return finish(text, gate, doc, errors, warnings);
+  return formatAuditResult(text, gate, doc, errors, warnings);
 }
-
-main();

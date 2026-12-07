@@ -1,66 +1,59 @@
-# 架构：module、缝、四条轻护栏
+# 架构：深模块单入口 CLI、接缝与四条硬护栏
 
-给**改它的人**读。
+给**维护与改造本模块的人**读。术语边界见 [GLOSSARY.md](../GLOSSARY.md)，核心架构裁决见库顶 `docs/adr/0014-verified-analysis-layer-and-retire-fact-audit-1-0.md`。
 
-## 目的与全景
+## 全景数据流
 
 ```text
-来源材料 ──source-index.mjs (init/register/blind-spot/stamp)──> source-index.json (2.1.0)
-                                                                     │
-成品 ──> enumerate-surface.mjs --source-index ──> surface.json       │
-            (surface_sha256 + unmatched_in_sources)                  │
-                                  │                                  ↓
-                                  └──> 独立核查子代理（干净上下文）──> fact-audit.json (1.1.0)
-                                                                          │
-                                                                          ↓
-                                                       validate-fact-audit.mjs --gate
+原始材料 / 分析箱产物
+  ── fact-check.mjs ledger (init/register/register-batch/blind-spot/import-analysis/stamp/validate)
+  ──> source-index.json (source-index/2.1.0, 含 read_scope/gap_scope 与 verified_analysis)
+                                                                      │
+成品 ──> fact-check.mjs surface --source-index ──> surface.json       │
+           (raw-byte artifact.sha256 + surface_sha256                 │
+            + unmatched_in_sources[number + cjk-number])              │
+                                  │                                   ↓
+                                  └──> 独立核查子代理（干净上下文）──> fact-audit.json (fact-audit/1.1.0)
+                                                                           │
+                                                                           ↓
+                                                 fact-check.mjs audit / gate
+                                                 (内嵌调用 validateSourceIndexDoc)
 ```
-
-本模块把原 `planners-source-index` 与 `planners-fact-check` 合为 `00-system/planners-fact-check` 单一深模块：统一管理「来源登记与覆盖盲区」和「事实核查与四条轻确定性护栏」。
-
-**防造假独立性原则**：独立性来自运行时启动不带作者推理、预期答案或暗示的独立子代理上下文，而非把来源台账与核查器拆在两个不同目录。
 
 ## 模块表
 
-| module | 它是什么 | 拥有什么（唯一主人） | 接口 | 不做什么 |
+| module | 职责 | 拥有什么（唯一真源） | 接口 | 不做什么 |
 |---|---|---|---|---|
-| `SKILL.md` | 触发面与工作流 | 台账写入规范、独立核查派单/续检纪律、四条护栏执行顺序 | 模型入口 | 不复述 Schema 字段清单 |
-| `contracts/source-index.schema.json` | 来源台账契约**权威** | `source-index/2.1.0`（兼容 `2.0.0`）字段、枚举、`provenance` 与盲区约束 | 被校验器与写入 CLI 读取 | 不解释业务分析方法 |
-| `contracts/fact-audit.schema.json` | 事实核查契约**权威** | `fact-audit/1.1.0`（兼容 `1.0.0` 过渡）字段、`surface` 绑定、`check` 算式与裁定枚举 | 被校验器读；被上游引用 | 不解释怎么写文案 |
-| `scripts/lib/schema-validate.mjs` | 共享 Schema 校验核 | 唯一的 `validateSchema()` 实现（`const`/`enum`/`integer`/`minimum`/`additionalProperties`） | 被两大校验器共用 | 不做跨文件语义逻辑 |
-| `scripts/lib/json-hash.mjs` | 规范化哈希助手 | `canonical()`、`sha256`、`computeIndexSha256()` | 被 CLI / 枚举器 / 校验器共用 | 无状态工具 |
-| `scripts/lib/derived-calc.mjs` | 安全算式复算器 | 零 `eval` 递归下降解析器、`ratio|pct|growth|diff|sum|product` 复算与容差比较 | 被 `validate-fact-audit` 调用 | 不执行任意 JS 语句 |
-| `scripts/source-index.mjs` | 唯一台账写入 CLI | `init` / `register` / `blind-spot` / `stamp` / `validate`；禁写非法 `provenance`、`unread` 跳读盘 | CLI 入口 | 不做正文事实核查 |
-| `scripts/validate-source-index.mjs` | 来源台账校验器 | Schema 校验 + 原文件/派生层哈希、覆盖闸门、盲区交叉、`provenance`、`index_sha256` | CLI + `validateSourceIndexDoc()` | 不静默修改原文件 |
-| `scripts/enumerate-surface.mjs` | 预扫枚举器（护栏 1+2） | 提取数字（含 ±24 窗口 `CJK_NUM`）/原话/强度词、生成 `surface_sha256`、`--source-index` 抓 `unmatched_in_sources` | CLI `<成品> [--source-index] [--out] [--text]` | 不做语义裁定 |
-| `scripts/validate-fact-audit.mjs` | 核查校验与交付门（护栏 1–4） | 绑定成品/预扫/台账哈希、孤儿数字强制交待、衍生算式复算、`--gate` 硬拦 `confirmed`/`no_source`/`summary` | CLI `<audit.json> [--gate] [--surface] [--strict] [--text]` | 不替代独立语义回源 |
-| `evals/run.mjs` | 回归总入口 | 串联 `fact-check` 基线、`evals/source-index.mjs`（24 项来源回归）、`evals/source-index-cli.mjs` 与 `evals/guardrails.mjs` | `node evals/run.mjs` | 不代替人工抽查语义漂移 |
-| `GOTCHAS.md` | 候选经验 | 现象／原因／行为修正／证据／状态 | 人读 | 不存过程日志 |
+| `SKILL.md` | 精炼入口与双分支路由 | OKR、统一 CLI 表、独立性边界、按角色渐进披露指针 | 模型入口（60–80 行） | 不堆砌子分支细节或 Schema 缓存 |
+| `GLOSSARY.md` | 领域词表 | 10 个核心术语定义与禁用别名 | 跨模块术语契约 | 不存实现细节 |
+| `references/source-ledger.md` | 台账分支说明 | `ledger` 子命令流、`provenance` 分级、`read_scope`/`gap_scope` 与 `verified_analysis` 导入规程 | 上游写台账按需加载 | 不夹杂独立核查细则 |
+| `references/fact-audit.md` | 核查分支说明 | 独立上下文派单、预扫边界、`fact-audit/1.1.0` 编写与 `gate` 判据 | 独立核查子代理按需加载 | 不解释业务写作方法 |
+| `contracts/source-index.schema.json` | 来源台账契约权威 | `source-index/2.1.0`（只读兼容 `2.0.0`）、安全 `source_id`、`read_scope`/`gap_scope`、`origin.url`/`acquisition`、`verified_analysis` | 被 `source-index-core` 校验 | 不解释分析方法 |
+| `contracts/fact-audit.schema.json` | 事实核查契约权威 | 严格 `fact-audit/1.1.0`（彻底移除 `1.0.0`）字段、`surface` 绑定、`check` 算式与裁定枚举 | 被 `audit-core` 校验 | 不解释文案润色 |
+| `scripts/fact-check.mjs` | 唯一主入口 CLI | 路由 `ledger` / `surface` / `audit` / `gate` 与统一退出码处理 | `node scripts/fact-check.mjs <cmd>` | 不承载业务细节 |
+| `scripts/lib/cli-args.mjs` | 严格参数解析器 | 显式 `booleans`/`values`/`multiValues` 表、未知参数拒收、`--flag=value`、`--` 与 `--help` | 被所有子命令共享 | 不静默吞参或放行未知选项 |
+| `scripts/lib/source-index-core.mjs` | 来源台账深模块 | `validateSourceIndexDoc()`、`validateSourceIndexFile()`、`ledger` 全子命令、`verified_analysis` 上限与盲区继承、`import-analysis` | 供 `fact-check.mjs` 与 `audit-core` 调用 | 不做正文核查 |
+| `scripts/lib/surface-core.mjs` | 预扫与孤儿检测深模块 | Markdown 噪声屏蔽、JSONL 技术字段过滤、`verified_analysis` 结构化数值池与尺度/舍入等价归一、中英文孤儿数字检测 | 供 `fact-check.mjs surface` 调用 | 不做语义裁定 |
+| `scripts/lib/audit-core.mjs` | 核查校验与硬门禁深模块 | `fact-audit/1.0.0` 硬拒、内嵌 `validateSourceIndexDoc()`、原始字节哈希核验、中英文孤儿交待与四护栏 `gate` | 供 `fact-check.mjs audit/gate` 调用 | 不替代人工回源读全文 |
+| `scripts/lib/derived-calc.mjs` | 安全算式复算器 | 零 `eval` 递归下降解析器与六算子容差复算 | 被 `audit-core` 调用 | 不执行任意代码 |
+| `scripts/lib/json-hash.mjs` | 哈希与 IO 探针 | `canonical()`、`sha256FileStream()`（`createReadStream`）、8KB 头部 `looksBinaryHeader()`、标准原始字节 `hashArtifactFile()` | 全模块共用 | 不做历史锚点剥离 |
+| `scripts/lib/atomic-io.mjs` | 原子写盘与并发锁 | 同盘目录锁（支持同步/异步 `fn`、死进程 PID 抢占与 nonce 防越权释放）与 `fsync` 原子替换 | 被 `source-index-core` 调用 | 不依赖外部锁服务 |
+| `scripts/lib/schema-validate.mjs` | 共享 Schema 校验核 | 唯一 JSON Schema 子集校验实现 | 被两大核心共用 | 不含跨文件语义 |
+| `evals/run.mjs` | 唯一回归总入口 | 串联核心门禁、`source-index.mjs`、`source-index-cli.mjs`、`guardrails.mjs` 与 `v3-unified-cli.mjs` | `node evals/run.mjs` | 不代替人工语义抽查 |
 
-## 缝与消费边界
+## 消费接缝边界
 
-| 缝 | 谁交给谁 | 内容 |
+| 缝 | 调用方向 | 契约内容 |
 |---|---|---|
-| 来源写入接口 | `quali` / `quanti` / `proposal` / `bypage` / `video-manager` → 本模块 | 调用 `scripts/source-index.mjs` 写入并 `--stamp` `source-index/2.1.0` |
-| 核查输入 | 调用方 → 独立核查子代理 | 仅提供：本 Skill 路径、成品绝对路径、`source-index.json` 绝对路径、输出路径 |
-| 核查输出 | 独立核查子代理 → 调用方 / `planners-board` | 通过 `--gate` 的 `fact-audit.json`（`fact-audit/1.1.0`，过渡期兼容 `1.0.0`） |
-| 与 claim 审计边界 | `planners-quali-box` `claim-ledger` ↔ 本模块 | claim 审计问“解释是否成立”；事实核查问“展示出的数字/引文/口径是否属实” |
-| 与审阅内核边界 | 本模块 ↔ `planners-review-core` | 本模块只管台账、核查产物与 `--gate` 放行；页面呈现与批注流转归审阅面 |
+| 来源建账与更新 | `planners-quali-box` / `planners-quanti-box` / `planners-proposal` / `planners-bypage` → 本模块 | 调用 `fact-check.mjs ledger` 维护并盖章 `source-index/2.1.0` |
+| 已验证分析交接 | `planners-quali-box` / `planners-quanti-box` → `planners-proposal` / `planners-bypage`（经本模块） | 经 `ledger import-analysis` 挂载 `verified_analysis`，自动继承上游 `provenance` 上限与全部 `blind_spots[]` |
+| 独立核查派单 | 上游父流程 → 独立核查子代理 | 仅提供 Skill 路径、成品路径、`source-index.json` 路径、`fact-audit.json` 输出路径 |
+| 交付硬门禁 | `planners-bypage` / `planners-board` / 人工核稿 → 本模块 | `fact-check.mjs gate` 返回退出码 `0` 方可放行；文档指纹全库统一为标准原始字节 SHA-256 |
+| 与审阅内核边界 | 本模块 ↔ `planners-review-core` | 本模块只管台账、核查产物与 `gate` 放行；审阅页面与空间批注归审阅接缝 |
 
-## 四条轻确定性护栏的定位（与语义复核分工）
+## 关键工程不变量
 
-1. **护栏 1（预扫绑定）**：防止核查跳过 `enumerate-surface` 或用旧版清单冒充当前稿。
-2. **护栏 2（孤儿数字强制交待）**：用千分位归一词法比对抓出在所有可读来源全文里零次出现的数字，强迫核查员在 `suspects[]` 显式写明是 `derived`/`planned`/`non_factual` 还是 `confirmed`，消灭漏看；不复活千行跨文件重正则对齐引擎，避免高误报。
-3. **护栏 3（脚本复算 `derived`）**：只信安全递归下降解析器与确定性公式结果，不轻信模型口头自称 `agrees: true`。
-4. **护栏 4（真 `--gate` 与来源上限）**：把 `--gate` 从“只告警”变为真交付阻断——缺失 `index_sha256`、不存在的 `evidence.source_id`、把 `provenance: "summary"` 当证据、或残留 `confirmed` / `no_source` 均返回非零退出码。
-
-**枚举器永远指不到的东西**（删分母、丢失限定条件、选择性引用）仍由独立上下文核查员整段回读来源原文兜底。
-
-## 兼容过渡说明
-
-`fact-audit/1.0.0` 仍可在未带 `--strict` 时作过渡兼容（输出 `legacy_fact_audit_contract` 警告，保留 `1.0.0` 校验行为），供 `planners-bypage` 等上游在迁移票（#11）完成前平稳运行；新核查一律产出 `fact-audit/1.1.0`。
-
-## 退役与合并记录
-
-- 吸收原 `00-system/planners-source-index` 契约、校验器与全部 24 条回归至本模块（原独立目录待上游迁移完成后统一归档）。
-- 消除原 `validate-source-index.mjs` 与 `validate-fact-audit.mjs` 两份重复的 `validateNode()` 实现，收敛为单一 `scripts/lib/schema-validate.mjs`。
+1. **零降级绕过**：`fact-audit/1.0.0` 在 Schema 与运行时均硬拒（`retired_fact_audit_contract`），`gate` 永远全开四条护栏并连带调用 `validateSourceIndexDoc()`。
+2. **大文件与二进制安全**：所有文件哈希均通过 `fs.createReadStream` 流式计算；二进制探测仅通过 `fs.openSync` + `fs.readSync` 读取头部 8KB；`unread` 与 `excluded` 彻底跳过磁盘读取。
+3. **单一标准字节哈希**：全库纯净 Markdown 与非 Markdown 文件统一使用标准原始字节 SHA-256，与 `planners-board` 入库校验 100% 一致。
+4. **零外部 npm 依赖**：全部脚本纯 Node.js ESM（Node 20+）运行。

@@ -13,11 +13,8 @@
   ],
   "properties": {
     "contract_version": {
-      "enum": [
-        "fact-audit/1.0.0",
-        "fact-audit/1.1.0"
-      ],
-      "description": "1.0.0 为旧版过渡契约（兼容旧上游直至迁移）；新核查一律写 fact-audit/1.1.0。"
+      "const": "fact-audit/1.1.0",
+      "description": "唯一有效契约版本为 fact-audit/1.1.0（fact-audit/1.0.0 已彻底退役，禁止降级绕过四条护栏）。"
     },
     "artifact": {
       "type": "object",
@@ -47,7 +44,7 @@
       "required": [
         "sha256"
       ],
-      "description": "对应 enumerate-surface.mjs 产出的预扫清单绑定（fact-audit/1.1.0 必填）",
+      "description": "对应 fact-check.mjs surface 产出的预扫清单绑定（fact-audit/1.1.0 必填）",
       "properties": {
         "path": {
           "type": [
@@ -123,12 +120,11 @@
     },
     "blind_spots": {
       "type": "array",
-      "description": "从来源索引抄过来的盲区。**没读到的部分必须出现在这里**，否则下游会把它当全量",
+      "description": "从来源索引完整抄过来的盲区（统一使用 gap_scope，兼容历史 scope）。**没读到的部分必须出现在这里**，否则下游会把它当全量",
       "items": {
         "type": "object",
         "additionalProperties": false,
         "required": [
-          "scope",
           "reason",
           "impact"
         ],
@@ -138,6 +134,10 @@
               "string",
               "null"
             ]
+          },
+          "gap_scope": {
+            "type": "string",
+            "minLength": 1
           },
           "scope": {
             "type": "string",

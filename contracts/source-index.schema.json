@@ -15,7 +15,7 @@
         "source-index/2.0.0",
         "source-index/2.1.0"
       ],
-      "description": "2.0.0 为旧版（可读，校验器给 legacy 警告）；2.1.0 要求每个来源登记 provenance。新索引一律写 2.1.0。"
+      "description": "2.0.0 为历史旧版（仅只读兼容并给 legacy 警告）；2.1.0 要求非 unread/excluded 来源登记 provenance 并区分 read_scope 与 gap_scope。新台账一律写 source-index/2.1.0。"
     },
     "source_root": {
       "type": "string",
@@ -28,7 +28,7 @@
         "null"
       ],
       "pattern": "^[a-f0-9]{64}$",
-      "description": "本文件除去本字段后的内容哈希；供下游『派生关系』锚定一份确定的来源登记版本"
+      "description": "本文件除去本字段后的规范化内容哈希；供下游派生与事实核查锚定确定的来源登记版本"
     },
     "sources": {
       "type": "array",
@@ -40,14 +40,13 @@
           "source_id",
           "origin",
           "kind",
-          "audit_layer",
           "coverage"
         ],
         "properties": {
           "source_id": {
             "type": "string",
-            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$",
-            "description": "全局唯一。允许沿用 quali 的 dataset:locator 形式，不强制 src- 前缀"
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+            "description": "全局唯一的文件/数据集/已验证分析包标识；全链路安全字符集（不含冒号与斜杠，且禁止 ..），与定性记录级 record_id 严格区分"
           },
           "origin": {
             "type": "object",
@@ -59,7 +58,7 @@
               "path": {
                 "type": "string",
                 "minLength": 1,
-                "description": "相对 source_root"
+                "description": "相对 source_root 的文件路径"
               },
               "sha256": {
                 "type": [
@@ -67,11 +66,71 @@
                   "null"
                 ],
                 "pattern": "^[a-f0-9]{64}$",
-                "description": "原文件内容哈希。**coverage.status=unread 时可以为 null** —— 发现即登记，未读的来源不必为它付哈希代价（几 GB 的视频会在这一步白读一遍）；一旦不是 unread 就必须给。"
+                "description": "原文件内容流式哈希。coverage.status 为 unread 或 excluded 时跳过读盘为 null；其余覆盖状态必填。"
               },
               "bytes": {
                 "type": "integer",
                 "minimum": 0
+              },
+              "url": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "minLength": 1,
+                "description": "可选：原始网络链接或公开资料源 URI"
+              }
+            }
+          },
+          "acquisition": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": true,
+            "description": "可选：上游采集元信息透传（抓取时间、发布时间、发布方、采集方式、许可协议等）",
+            "properties": {
+              "accessed_at": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "published_at": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "publisher": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "method": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "license": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "query": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "notes": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             }
           },
@@ -89,7 +148,7 @@
           "role": {
             "type": "string",
             "minLength": 1,
-            "description": "这份材料在项目里干什么用。**coverage.status=unread 时可以为空**（还没读，用途未知）；不是 unread 时必填。"
+            "description": "这份材料在项目里的用途。coverage.status 为 unread 或 excluded 时可省略；其余状态必填。"
           },
           "provenance": {
             "enum": [
@@ -98,25 +157,30 @@
               "press",
               "summary"
             ],
-            "description": "这份内容是谁说的、几手：primary=一手原始材料（官方文件/原始数据/本人记录），secondary=基于一手写的分析或转述（研究报告、测评），press=新闻稿或媒体转述，summary=二次整理摘要（别人已经提炼过一轮的要点）。**哈希（origin.sha256）只证明本地文件没被改，不证明内容可信**；能不能被结论引用看这个字段。契约 2.1.0 起为必填（unread 除外）。"
+            "description": "来源等级（四级受控枚举）：primary=一手原始材料、secondary=二手分析、press=媒体通稿、summary=二次摘要（仅作检索线索、严禁作为结论证据）。契约 2.1.0 起非 unread/excluded 来源必填。"
           },
           "evidence_role": {
             "type": "string",
-            "description": "可选。这条来源/记录能证明什么（quali evidence_role 的悬挂位，语义归属留给事实核查）"
+            "description": "可选：证据角色悬挂位"
           },
           "audit_layer": {
-            "type": "object",
+            "type": [
+              "object",
+              "null"
+            ],
             "additionalProperties": false,
             "required": [
               "mode"
             ],
+            "description": "派生审计层或已验证分析层声明。coverage.status 为 unread 或 excluded 时可省略或为 null。",
             "properties": {
               "mode": {
                 "enum": [
                   "source_file",
                   "audit_companion",
                   "normalized_table",
-                  "normalized_corpus"
+                  "normalized_corpus",
+                  "verified_analysis"
                 ]
               },
               "path": {
@@ -124,7 +188,7 @@
                   "string",
                   "null"
                 ],
-                "description": "mode != source_file 时必填；相对本文件目录"
+                "description": "mode 为 audit_companion / normalized_table / normalized_corpus 时必填（相对本文件目录）；verified_analysis 时可选"
               },
               "sha256": {
                 "type": [
@@ -139,7 +203,7 @@
                   "null"
                 ],
                 "pattern": "^[a-f0-9]{64}$",
-                "description": "派生层绑定的上游版本。bypage 绑 origin.sha256；quanti 绑 CP0 快照 hash"
+                "description": "派生层绑定的上游原文件版本哈希"
               },
               "snapshot_sha256": {
                 "type": [
@@ -147,21 +211,151 @@
                   "null"
                 ],
                 "pattern": "^[a-f0-9]{64}$",
-                "description": "上游『已确认快照』的 hash，与 derived_from_sha256 分开记，允许多跳"
+                "description": "上游已确认快照哈希"
               },
               "method": {
                 "type": [
                   "string",
                   "null"
                 ],
-                "description": "提取/转换方式，如 pdftotext-layout、pandoc-plain、csv-normalize"
+                "description": "提取、转换或分析方法标识，如 pdftotext-layout、planners-quanti-box/v3"
               },
               "anchor_marks": {
                 "type": [
                   "string",
                   "null"
                 ],
-                "description": "派生文本里的锚标记，如 '=== PAGE n ==='；事实核查据此把 anchors 映回文本"
+                "description": "派生文本里的锚标记，如 '=== PAGE n ==='"
+              },
+              "analysis_artifacts": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "minItems": 1,
+                "description": "mode=verified_analysis 必填：分析箱产出的结构化账本清单（相对本文件目录路径或含 sha256/role 的对象）",
+                "items": {
+                  "type": [
+                    "string",
+                    "object"
+                  ],
+                  "minLength": 1,
+                  "additionalProperties": false,
+                  "required": [
+                    "path"
+                  ],
+                  "properties": {
+                    "path": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "sha256": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "pattern": "^[a-f0-9]{64}$"
+                    },
+                    "role": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              },
+              "derived_from_sources": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "minItems": 1,
+                "description": "mode=verified_analysis 必填：所依赖的全部上游原始 source_id 列表",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+                }
+              },
+              "upstream_source_index": {
+                "type": [
+                  "string",
+                  "object",
+                  "null"
+                ],
+                "minLength": 1,
+                "additionalProperties": false,
+                "required": [
+                  "path"
+                ],
+                "description": "可选：跨项目导入 verified_analysis 时指向的上游 source-index.json 相对路径或 {path, index_sha256}",
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "index_sha256": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "pattern": "^[a-f0-9]{64}$"
+                  }
+                }
+              },
+              "upstream_provenance": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "enum": [
+                    "primary",
+                    "secondary",
+                    "press",
+                    "summary"
+                  ]
+                },
+                "description": "可选：上游原始来源等级快照，用于校验 provenance 上限不可洗白"
+              },
+              "upstream_blind_spots": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "description": "可选：上游必须完整继承的盲区快照",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "reason",
+                    "impact"
+                  ],
+                  "properties": {
+                    "source_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "gap_scope": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "scope": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "reason": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "impact": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                }
               }
             }
           },
@@ -180,27 +374,35 @@
                   "excluded",
                   "unread"
                 ],
-                "description": "full / partial / sampled / excluded / unread。规则：① partial 与 sampled 必须在 blind_spots[] 里各有一条（这才是「可能被当成全量」的危险）；② unread 必须写 reason 与 impact_if_incomplete（未读的来源不进任何结论，风险由这两项表达）；③ excluded 只要求 reason。"
+                "description": "full / partial / sampled / excluded / unread。① partial 与 sampled 须填写 coverage.read_scope 且在 blind_spots[] 登记独立 gap_scope；② unread 与 excluded 跳过读盘与哈希，须写 reason 与 impact_if_incomplete。"
+              },
+              "read_scope": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "已读/已纳入分析的明确范围（与 blind_spots[].gap_scope 严格分离）"
               },
               "scope": {
                 "type": [
                   "string",
                   "null"
                 ],
-                "description": "实际读到的范围（自由文本，人读）"
+                "description": "历史遗留只读兼容字段；新台账一律使用 read_scope"
               },
               "reason": {
                 "type": [
                   "string",
                   "null"
                 ],
-                "description": "没读全或排除的原因"
+                "description": "没读全、排除或未读的原因"
               },
               "impact_if_incomplete": {
                 "type": [
                   "string",
                   "null"
-                ]
+                ],
+                "description": "信息不全、未读或排除会让哪些判断不成立"
               },
               "counts": {
                 "type": [
@@ -211,7 +413,7 @@
                   "type": "integer",
                   "minimum": 0
                 },
-                "description": "账目：如 {logical_records:412, empty_text:3, rows:1200, missing_cells:88}"
+                "description": "账目计数：如 {logical_records:412, rows:1200}"
               }
             }
           },
@@ -220,7 +422,7 @@
               "string",
               "null"
             ],
-            "description": "一行/一条代表谁。quanti observation_unit；quali 在 stage 里判断的『分析单位』"
+            "description": "一行/一条代表的分析单位"
           },
           "anchors": {
             "type": "array",
@@ -252,7 +454,7 @@
               "type": "string",
               "minLength": 1
             },
-            "description": "与其他材料互相矛盾的客观事实；论证级反证不放这里"
+            "description": "与其他材料互相矛盾的客观事实"
           },
           "notes": {
             "type": "string"
@@ -262,12 +464,11 @@
     },
     "blind_spots": {
       "type": "array",
-      "description": "没读到的部分独立成册；每条必须能追溯到某个 source_id 或明确的『未纳入登记』",
+      "description": "未读缺口独立成册；每条必须使用 gap_scope 描述缺口区间并可追溯到 source_id 或全局缺口",
       "items": {
         "type": "object",
         "additionalProperties": false,
         "required": [
-          "scope",
           "reason",
           "impact"
         ],
@@ -278,10 +479,15 @@
               "null"
             ]
           },
+          "gap_scope": {
+            "type": "string",
+            "minLength": 1,
+            "description": "缺的是哪一段/哪些文件/哪些记录（严禁把已读范围 read_scope 抄写至此）"
+          },
           "scope": {
             "type": "string",
             "minLength": 1,
-            "description": "缺的是哪一段/哪些文件/哪些记录"
+            "description": "历史遗留只读兼容字段；新台账一律使用 gap_scope"
           },
           "reason": {
             "type": "string",

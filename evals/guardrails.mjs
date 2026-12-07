@@ -7,13 +7,11 @@ import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '..');
-const ENUM = join(ROOT, 'scripts', 'enumerate-surface.mjs');
-const SRC_CLI = join(ROOT, 'scripts', 'source-index.mjs');
-const VALIDATE = join(ROOT, 'scripts', 'validate-fact-audit.mjs');
+const FACT_CHECK = join(ROOT, 'scripts', 'fact-check.mjs');
 const sha = (buf) => createHash('sha256').update(buf).digest('hex');
 
-function runNode(script, args) {
-  const r = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' });
+function runFactCheck(args) {
+  const r = spawnSync(process.execPath, [FACT_CHECK, ...args], { encoding: 'utf8' });
   let parsed = null;
   try {
     parsed = JSON.parse(r.stdout);
@@ -35,7 +33,7 @@ export function runGuardrailEvals({ ok, bad }) {
       '年度目标是明年在华东华南西南西北全面落地渠道铺货工程，而本次盲测调研显示八成受访者最关注续航。\n本季度同比去年增长八成。\n',
       'utf8',
     );
-    const r = runNode(ENUM, [f]);
+    const r = runFactCheck(['surface', f]);
     const cands = r.out?.candidates || [];
     const c1 = cands.find((c) => c.location.line === 1 && c.surface === '八成');
     const c2 = cands.find((c) => c.location.line === 2 && c.surface === '八成');
@@ -52,15 +50,15 @@ export function runGuardrailEvals({ ok, bad }) {
     const f2 = join(rootDir, 'surf-b.md');
     writeFileSync(f1, '销量 100 台。\n', 'utf8');
     writeFileSync(f2, '销量 200 台。\n', 'utf8');
-    const r1 = runNode(ENUM, [f1]);
-    const r2 = runNode(ENUM, [f2]);
+    const r1 = runFactCheck(['surface', f1]);
+    const r2 = runFactCheck(['surface', f2]);
     if (
       r1.code === 0
       && /^[a-f0-9]{64}$/.test(r1.out?.surface_sha256 || '')
       && r1.out?.artifact?.sha256 === sha(readFileSync(f1))
       && r1.out?.surface_sha256 !== r2.out?.surface_sha256
     ) {
-      ok('护栏 1：enumerate-surface 输出 surface_sha256 与 artifact.sha256 且随内容变化');
+      ok('护栏 1：fact-check surface 输出 surface_sha256 与 artifact.sha256 且随内容变化');
     } else {
       bad(`surface_sha256 输出异常：r1=${JSON.stringify(r1.out)}`);
     }
@@ -77,25 +75,25 @@ export function runGuardrailEvals({ ok, bad }) {
     writeFileSync(join(work, 'sources', 'c.pdf'), Buffer.from('%PDF-1.4\x00\x02rawbinaryonly'));
 
     const idxPath = join(work, 'source-index.json');
-    runNode(SRC_CLI, ['init', idxPath, '--source-root', 'sources']);
-    runNode(SRC_CLI, ['register', idxPath, '--id', 'src-a', '--path', 'a.md', '--kind', 'document', '--role', '文本来源', '--provenance', 'primary']);
-    runNode(SRC_CLI, [
-      'register', idxPath, '--id', 'src-b', '--path', 'b.pdf', '--kind', 'document',
+    runFactCheck(['ledger', 'init', idxPath, '--source-root', 'sources']);
+    runFactCheck(['ledger', 'register', idxPath, '--id', 'src-a', '--path', 'a.md', '--kind', 'document', '--role', '文本来源', '--provenance', 'primary']);
+    runFactCheck([
+      'ledger', 'register', idxPath, '--id', 'src-b', '--path', 'b.pdf', '--kind', 'document',
       '--role', '审计副本来源', '--provenance', 'primary', '--mode', 'audit_companion',
       '--audit-path', 'audit/b.txt', '--audit-method', 'pdftotext-layout', '--anchor-marks', '=== PAGE n ===',
     ]);
-    runNode(SRC_CLI, [
-      'register', idxPath, '--id', 'src-c-bin', '--path', 'c.pdf', '--kind', 'document',
+    runFactCheck([
+      'ledger', 'register', idxPath, '--id', 'src-c-bin', '--path', 'c.pdf', '--kind', 'document',
       '--role', '无副本二进制', '--provenance', 'secondary',
     ]);
-    runNode(SRC_CLI, [
-      'register', idxPath, '--id', 'src-d-unread', '--path', 'missing-huge.mp4', '--kind', 'media',
+    runFactCheck([
+      'ledger', 'register', idxPath, '--id', 'src-d-unread', '--path', 'missing-huge.mp4', '--kind', 'media',
       '--coverage', 'unread', '--reason', '未读', '--impact', '缺视频内容', '--stamp',
     ]);
 
     const artifact = join(work, 'draft.md');
     writeFileSync(artifact, '2024 年销量 1,200 台，复购人数 20 人，总营收 1188000 元，预计目标 5000 台。\n', 'utf8');
-    const r = runNode(ENUM, [artifact, '--source-index', idxPath]);
+    const r = runFactCheck(['surface', artifact, '--source-index', idxPath]);
     const unmatchedSurfaces = (r.out?.unmatched_in_sources || []).map((u) => u.surface);
     const skippedIds = (r.out?.source_index?.skipped_sources || []).map((s) => s.source_id);
     if (
@@ -121,7 +119,7 @@ export function runGuardrailEvals({ ok, bad }) {
       '---\nformat: 纯净 Markdown 稿\nversion: 2\ndoc: by-page\nproject: AnchorSkipTest\n---\n\n# 一、销量 <!-- b:9912ab -->\n\n2024 年销量 1200 台。 <!-- b:884412 -->\n',
       'utf8',
     );
-    const fmRes = runNode(ENUM, [fmArtifact, '--source-index', idxPath]);
+    const fmRes = runFactCheck(['surface', fmArtifact, '--source-index', idxPath]);
     const fmSurfaces = (fmRes.out?.candidates || []).map((c) => c.surface);
     if (
       fmRes.code === 0
@@ -144,9 +142,9 @@ export function runGuardrailEvals({ ok, bad }) {
     writeFileSync(join(work, 'sources', 'digest.md'), '摘要称市场规模 999 亿。\n', 'utf8');
 
     const idxPath = join(work, 'source-index.json');
-    runNode(SRC_CLI, ['init', idxPath, '--source-root', 'sources']);
-    runNode(SRC_CLI, ['register', idxPath, '--id', 'src-primary', '--path', 'primary.md', '--kind', 'document', '--role', '一手调研', '--provenance', 'primary']);
-    runNode(SRC_CLI, ['register', idxPath, '--id', 'src-digest', '--path', 'digest.md', '--kind', 'document', '--role', '二手摘要线索', '--provenance', 'summary', '--stamp']);
+    runFactCheck(['ledger', 'init', idxPath, '--source-root', 'sources']);
+    runFactCheck(['ledger', 'register', idxPath, '--id', 'src-primary', '--path', 'primary.md', '--kind', 'document', '--role', '一手调研', '--provenance', 'primary']);
+    runFactCheck(['ledger', 'register', idxPath, '--id', 'src-digest', '--path', 'digest.md', '--kind', 'document', '--role', '二手摘要线索', '--provenance', 'summary', '--stamp']);
     const idxDoc = JSON.parse(readFileSync(idxPath, 'utf8'));
 
     const artifactPath = join(work, 'deliverable.md');
@@ -158,7 +156,7 @@ export function runGuardrailEvals({ ok, bad }) {
     const artSha = sha(readFileSync(artifactPath));
 
     const surfPath = join(work, 'surface.json');
-    runNode(ENUM, [artifactPath, '--source-index', idxPath, '--out', surfPath]);
+    runFactCheck(['surface', artifactPath, '--source-index', idxPath, '--out', surfPath]);
     const surfDoc = JSON.parse(readFileSync(surfPath, 'utf8'));
     // Expected unmatched: 65 (line 1, derived), 12 (line 1, derived), 5000 (line 2, planned)
     const u65 = surfDoc.unmatched_in_sources.find((u) => u.surface === '65');
@@ -215,7 +213,7 @@ export function runGuardrailEvals({ ok, bad }) {
     const checkGate = (name, doc, extraArgs = []) => {
       const p = join(work, `${name}.json`);
       writeFileSync(p, JSON.stringify(doc, null, 2));
-      return runNode(VALIDATE, [p, '--gate', ...extraArgs]);
+      return runFactCheck(['gate', p, ...extraArgs]);
     };
     const errCodes = (res) => (res.out?.errors || []).map((e) => e.code);
 
@@ -255,12 +253,12 @@ export function runGuardrailEvals({ ok, bad }) {
       }
 
       const noIndexSurfPath = join(work, 'no-index-surface.json');
-      runNode(ENUM, [artifactPath, '--out', noIndexSurfPath]);
+      runFactCheck(['surface', artifactPath, '--out', noIndexSurfPath]);
       const noIndexSurfDoc = JSON.parse(readFileSync(noIndexSurfPath, 'utf8'));
       const noIndexAudit = baseAudit({ surface: { path: noIndexSurfPath, sha256: noIndexSurfDoc.surface_sha256 } });
       const r5 = checkGate('no-index-surf', noIndexAudit);
       if (r5.code !== 0 && errCodes(r5).includes('surface_unmatched_missing')) {
-        ok('护栏 2：enumerate-surface 未传 --source-index 在 --gate 阻断 → surface_unmatched_missing');
+        ok('护栏 2：fact-check surface 未传 --source-index 在 gate 阻断 → surface_unmatched_missing');
       } else {
         bad(`未传 --source-index 的预扫清单未拦：${JSON.stringify(errCodes(r5))}`);
       }
@@ -364,10 +362,10 @@ export function runGuardrailEvals({ ok, bad }) {
       if (r5.code !== 0 && errCodes(r5).includes('no_source_unresolved')) ok('护栏 4：未处理 no_source 项在 --gate 阻断 → no_source_unresolved');
       else bad(`no_source 未阻断 --gate：${JSON.stringify(errCodes(r5))}`);
 
-      // Draft mode allows confirmed (without --gate) so checker can report issues for fixing
+      // Draft mode allows confirmed (audit subcommand) so checker can report issues for fixing
       const draftPath = join(work, 'draft-confirmed.json');
       writeFileSync(draftPath, JSON.stringify(confirmedUnres, null, 2));
-      const rDraft = runNode(VALIDATE, [draftPath]);
+      const rDraft = runFactCheck(['audit', draftPath]);
       if (rDraft.code === 0 && rDraft.out?.confirmed === 1) ok('fact-audit/1.1.0 草稿模式允许输出 confirmed（仅 --gate 拦截）');
       else bad(`草稿模式不应阻断 confirmed：code=${rDraft.code} errors=${JSON.stringify(rDraft.out?.errors)}`);
 
@@ -392,15 +390,15 @@ export function runGuardrailEvals({ ok, bad }) {
     }
   }
 
-  // Slice M: Clean-text SHA-256 parity for .md (anchored vs anchor-free, fenced/inline code preservation, non-.md & legacy 1.0.0)
+  // Slice M: Standard raw-byte SHA-256 parity across .md and non-.md (retiring legacy anchor stripping & 1.0.0)
   {
-    const work = join(rootDir, 'clean-hash-parity');
+    const work = join(rootDir, 'raw-hash-parity');
     mkdirSync(join(work, 'sources'), { recursive: true });
     writeFileSync(join(work, 'sources', 'src.md'), '2024 年销量 1200 台。\n', 'utf8');
 
     const idxPath = join(work, 'source-index.json');
-    runNode(SRC_CLI, ['init', idxPath, '--source-root', 'sources']);
-    runNode(SRC_CLI, ['register', idxPath, '--id', 'src-1', '--path', 'src.md', '--kind', 'document', '--role', '主数据源', '--provenance', 'primary', '--stamp']);
+    runFactCheck(['ledger', 'init', idxPath, '--source-root', 'sources']);
+    runFactCheck(['ledger', 'register', idxPath, '--id', 'src-1', '--path', 'src.md', '--kind', 'document', '--role', '主数据源', '--provenance', 'primary', '--stamp']);
     const idxDoc = JSON.parse(readFileSync(idxPath, 'utf8'));
 
     const pureMd = [
@@ -417,128 +415,71 @@ export function runGuardrailEvals({ ok, bad }) {
       '| --- | --- |',
       '| 2024 | 1200 |',
       '',
-      '```markdown',
-      '代码围栏内示例 <!-- b:deadbeef --> 与 <!-- p:in-fence --> 必须保留',
-      '```',
-      '',
-      '行内代码 `<!-- b:cafebabe -->` 与 `<!-- p:inline -->` 必须保留。',
-      '',
       '> 出处引用。',
       '',
     ].join('\n');
 
-    const anchoredMd = [
-      '---',
-      'format: 纯净 Markdown 稿',
-      'doc: by-page',
-      '---',
-      '',
-      '# 一、核心判断<!-- b:a1b2c3 -->',
-      '',
-      '2024 年销量 1200 台。 <!-- p:p01 --> <!-- b:d4e5f6 -->',
-      '',
-      '| 年份 | 销量 |',
-      '| --- | --- |',
-      '| 2024 | 1200 |',
-      '<!-- b:11223344 -->',
-      '',
-      '```markdown',
-      '代码围栏内示例 <!-- b:deadbeef --> 与 <!-- p:in-fence --> 必须保留',
-      '```',
-      '<!-- p:after-fence -->',
-      '',
-      '行内代码 `<!-- b:cafebabe -->` 与 `<!-- p:inline -->` 必须保留。<!-- b:778899aa -->',
-      '',
-      '> 出处引用。<!-- b:00aabb -->',
-      '',
-    ].join('\n');
-
     const purePath = join(work, 'deliverable.md');
-    const anchoredCopyPath = join(work, 'deliverable-anchored.md');
     writeFileSync(purePath, pureMd, 'utf8');
-    writeFileSync(anchoredCopyPath, anchoredMd, 'utf8');
 
     const pureSurfPath = join(work, 'pure-surface.json');
-    const pureSurfRes = runNode(ENUM, [purePath, '--source-index', idxPath, '--out', pureSurfPath]);
-    const anchSurfRes = runNode(ENUM, [anchoredCopyPath, '--source-index', idxPath]);
-    const anchSurfaces = (anchSurfRes.out?.candidates || []).map((c) => c.surface);
+    const pureSurfRes = runFactCheck(['surface', purePath, '--source-index', idxPath, '--out', pureSurfPath]);
 
     if (
       pureSurfRes.code === 0
-      && anchSurfRes.code === 0
       && pureSurfRes.out?.artifact?.sha256 === sha(Buffer.from(pureMd, 'utf8'))
-      && anchSurfRes.out?.artifact?.sha256 === pureSurfRes.out?.artifact?.sha256
-      && !anchSurfaces.includes('01')
-      && !anchSurfaces.includes('11223344')
+      && pureSurfRes.out?.unmatched_in_sources?.length === 0
     ) {
-      ok('纯净 .md 与过渡带锚点 .md（含 b:/p: 与独立锚点行）计算出完全一致的 artifact.sha256');
+      ok('纯净 .md 使用标准原始字节 SHA-256，与全库其他工具哈希口径一致');
     } else {
-      bad(`纯净/带锚点 .md 指纹不一致：pure=${pureSurfRes.out?.artifact?.sha256} anch=${anchSurfRes.out?.artifact?.sha256} expected=${sha(Buffer.from(pureMd, 'utf8'))} surfaces=${JSON.stringify(anchSurfaces)}`);
+      bad(`纯净 .md 指纹异常：actual=${pureSurfRes.out?.artifact?.sha256} expected=${sha(Buffer.from(pureMd, 'utf8'))}`);
     }
 
-    // Check fenced & inline anchors were NOT stripped (changing fenced/inline comment MUST change hash)
-    const editedFenceMd = anchoredMd.replace('<!-- b:deadbeef -->', '<!-- b:feedface -->');
-    const editedFencePath = join(work, 'edited-fence.md');
-    writeFileSync(editedFencePath, editedFenceMd, 'utf8');
-    const editedFenceRes = runNode(ENUM, [editedFencePath]);
-    if (editedFenceRes.out?.artifact?.sha256 !== pureSurfRes.out?.artifact?.sha256) {
-      ok('代码围栏内示例 <!-- b:... --> 受保护不被误剥离');
-    } else {
-      bad('代码围栏内示例 <!-- b:... --> 被误剥离导致哈希未变化');
-    }
-
-    // End-to-end gate: check pure -> add workbench anchors (zero prose change) -> gate passes -> edit prose -> gate blocks
     const auditPath = join(work, 'fact-audit.json');
     const auditDoc = {
       contract_version: 'fact-audit/1.1.0',
       artifact: { path: 'deliverable.md', sha256: pureSurfRes.out.artifact.sha256 },
-      source_index: { path: 'source-index.json', index_sha256: idxDoc.index_sha256, read_at: '2026-12-02' },
+      source_index: { path: 'source-index.json', index_sha256: idxDoc.index_sha256, read_at: '2026-12-07' },
       surface: { path: 'pure-surface.json', sha256: pureSurfRes.out.surface_sha256, unmatched_count: 0 },
       checker: 'evals/guardrails.mjs',
-      checked_at: '2026-12-02',
+      checked_at: '2026-12-07',
       blind_spots: [],
       suspects: [],
     };
     writeFileSync(auditPath, JSON.stringify(auditDoc, null, 2));
 
-    // Overwrite deliverable.md with anchored version (zero prose changes)
-    writeFileSync(purePath, anchoredMd, 'utf8');
-    const gateAfterAnchor = runNode(VALIDATE, [auditPath, '--gate']);
-    if (gateAfterAnchor.code === 0) {
-      ok('先核查后写入锚点（零正文修改）再过 --gate 放行，不误报文件篡改');
+    const gateClean = runFactCheck(['gate', auditPath]);
+    if (gateClean.code === 0) {
+      ok('纯净 .md 在标准原始字节哈希下通过 gate');
     } else {
-      bad(`写入锚点后 --gate 误报失败：${JSON.stringify(gateAfterAnchor.out?.errors)}`);
+      bad(`纯净 .md gate 失败：${JSON.stringify(gateClean.out?.errors)}`);
     }
 
-    // Edit real prose in anchored deliverable.md -> gate must block with artifact_changed
-    writeFileSync(purePath, anchoredMd.replace('2024 年销量 1200 台', '2024 年销量 1300 台'), 'utf8');
-    const gateAfterEdit = runNode(VALIDATE, [auditPath, '--gate']);
+    // Any byte modification (including trailing HTML comments) changes SHA-256 and triggers artifact_changed
+    writeFileSync(purePath, pureMd.replace('2024 年销量 1200 台', '2024 年销量 1300 台'), 'utf8');
+    const gateAfterEdit = runFactCheck(['gate', auditPath]);
     if (gateAfterEdit.code !== 0 && gateAfterEdit.out?.errors?.some((e) => e.code === 'artifact_changed')) {
-      ok('带锚点 .md 修改真实正文后 --gate 仍准确拦截 artifact_changed');
+      ok('纯净 .md 修改内容后 gate 准确拦截 artifact_changed');
     } else {
-      bad(`带锚点 .md 修改正文后未拦截：code=${gateAfterEdit.code} errors=${JSON.stringify(gateAfterEdit.out?.errors)}`);
+      bad(`纯净 .md 修改后未拦截：code=${gateAfterEdit.code} errors=${JSON.stringify(gateAfterEdit.out?.errors)}`);
     }
 
-    // Non-.md files keep raw-byte hashing, and legacy fact-audit/1.0.0 with raw anchored hash remains compatible
-    const txtPath = join(work, 'plain.txt');
-    const txtBytes = Buffer.from('销量 1200 台。 <!-- b:112233 -->\n', 'utf8');
-    writeFileSync(txtPath, txtBytes);
-    const txtSurf = runNode(ENUM, [txtPath]);
+    // Legacy fact-audit/1.0.0 is strictly rejected (zero downgrade bypass)
     const legacyAuditPath = join(work, 'legacy-audit.json');
     writeFileSync(legacyAuditPath, JSON.stringify({
       contract_version: 'fact-audit/1.0.0',
-      artifact: { path: 'deliverable-anchored.md', sha256: sha(Buffer.from(anchoredMd, 'utf8')) },
-      source_index: { path: 'source-index.json', index_sha256: null, read_at: '2026-12-02' },
+      artifact: { path: 'deliverable.md', sha256: sha(readFileSync(purePath)) },
+      source_index: { path: 'source-index.json', index_sha256: null, read_at: '2026-12-07' },
       checker: 'evals/guardrails.mjs',
-      checked_at: '2026-12-02',
+      checked_at: '2026-12-07',
       blind_spots: [],
       suspects: [],
     }, null, 2));
-    const legacyGate = runNode(VALIDATE, [legacyAuditPath, '--gate']);
-    if (txtSurf.out?.artifact?.sha256 === sha(txtBytes) && legacyGate.code === 0) {
-      ok('非 .md 文件保持原始字节指纹，旧版 fact-audit/1.0.0 原始锚点指纹夹具保持兼容');
+    const legacyGate = runFactCheck(['gate', legacyAuditPath]);
+    if (legacyGate.code !== 0 && legacyGate.out?.errors?.some((e) => e.code === 'retired_fact_audit_contract')) {
+      ok('旧版 fact-audit/1.0.0 彻底退役，--gate 明确返回 retired_fact_audit_contract');
     } else {
-      bad(`非 .md 或旧版 1.0.0 兼容异常：txtShaMatch=${txtSurf.out?.artifact?.sha256 === sha(txtBytes)} legacyCode=${legacyGate.code} errors=${JSON.stringify(legacyGate.out?.errors)}`);
+      bad(`旧版 1.0.0 未被拒收：code=${legacyGate.code} errors=${JSON.stringify(legacyGate.out?.errors)}`);
     }
   }
 
