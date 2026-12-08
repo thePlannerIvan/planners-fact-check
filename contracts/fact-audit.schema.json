@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "fact-audit/1.1.0",
   "title": "Fact Audit",
-  "description": "一次事实核查的产出：默认通过，只列可疑项与未匹配孤儿数字交待；1.1.0 起强制绑定预扫清单、脚本复算与 --gate 硬阻断。",
+  "description": "一次事实核查的产出：默认通过，只列可疑项与未匹配孤儿数字交待；1.1.0 起强制绑定预扫清单、脚本复算与 fact-check.mjs gate 硬阻断。",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -94,7 +94,7 @@
             "null"
           ],
           "pattern": "^[a-f0-9]{64}$",
-          "description": "**索引文件自身**的 index_sha256（即 source-index 里那个字段的原值），不是被引用来源的哈希；1.1.0 在 --gate 下必填非空。"
+          "description": "**索引文件自身**的 index_sha256（即 source-index 里那个字段的原值），不是被引用来源的哈希；1.1.0 在 gate 门禁下必填非空。"
         },
         "read_at": {
           "type": [
@@ -370,7 +370,7 @@
               "accepted_with_caveat",
               "no_source"
             ],
-            "description": "pending 就是没裁定；fact-audit/1.1.0 --gate 下任何 confirmed / no_source / pending 均不放行"
+            "description": "pending 就是没裁定；fact-audit/1.1.0 在 gate 门禁下任何 confirmed / no_source / pending 均不放行"
           },
           "decided_by": {
             "enum": [

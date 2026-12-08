@@ -1,6 +1,6 @@
 # 来源台账规程（Branch A：`source-index/2.1.0`）
 
-适用于负责建账、登记来源、导入`可继承的分析结果（verified_analysis）`与补齐`未读盲区（Blind Spot）`的上游代理（`planners-quali-box`、`planners-quanti-box`、`planners-proposal`、`planners-bypage`）。完整参数以 `node "<F>/scripts/fact-check.mjs" ledger <subcommand> --help` 为准。
+适用于负责建账、登记来源、导入`可继承的分析结果（verified_analysis）`与补齐`未读盲区（Blind Spot）`的上游代理（`planners-quali-box`、`planners-quanti-box`、`planners-proposal`、`planners-bypage`）。字段契约以唯一真源 [contracts/source-index.schema.json](../contracts/source-index.schema.json) 为准，完整命令参数以 `node "<F>/scripts/fact-check.mjs" ledger <subcommand> --help` 为准。
 
 ## 核心纪律
 

@@ -30,11 +30,11 @@ node "<F>/scripts/fact-check.mjs" surface <成品> \
   - 对 `verified_analysis` 来源自动消费 `analysis-results.json`、`metrics-ledger.json`、`evidence-index.json` 并做小数/百分数、千分位/万亿及 1–2 位舍入等价归一。
   - 四位数事实年份（如 `2024`）默认归类为 `quoted` 须照来源核实，不排除为 `non_factual`。
 
-**预扫能力边界**：预扫仅做字面与数值比对，无法发现「成品省略分母或限定条件」「把一位受访者夸大成多位」「选择性引用而隐去反例」等语义漂移。核查员必须整段回读来源原文，把漏写限定与语义扭曲列为一等 `suspects[]`。
+**预扫能力边界与整段逐句语义核查要求**：预扫仅做字面与数值比对，无法发现「成品省略分母或限定条件」「主体/时间/单位错配」「把一位受访者夸大成多位」「选择性引用而隐去反例」等语义漂移。核查员必须**对成品每一段含事实主张的正文逐句回读对应来源原文**，将所有口径遗漏与语义扭曲登记为一等 `suspects[]` 条目（即使该句中的数字在来源中字面匹配）；不得仅核查 `unmatched_in_sources[]` 即结束本步。
 
 ### 步骤 3：编写`事实核查报告（Fact Audit）`（`fact-audit.json`）
 
-遵循 `contracts/fact-audit.schema.json` 输出 `contract_version: "fact-audit/1.1.0"`：
+遵循 [contracts/fact-audit.schema.json](../contracts/fact-audit.schema.json) 输出 `contract_version: "fact-audit/1.1.0"`：
 
 - **绑定三元组**：
   - `artifact`: `{ path, sha256 }`（标准原始字节哈希）；
@@ -49,17 +49,18 @@ node "<F>/scripts/fact-check.mjs" surface <成品> \
   - 使用 `op`（`ratio` | `pct` | `growth` | `diff` | `sum` | `product`）配 `numerator`/`denominator`/`values`，或使用安全四则表达式 `formula`；
   - 同时填写 `reported`、`recomputed`、`agrees` 与可选 `tolerance`，由内置无 `eval` 解析器确定性复算。
 
-### 步骤 4：草稿校验、返修与交付`门禁（Gate）`
+### 步骤 4：双终态校验、返修与交付`门禁（Gate）`
 
 ```bash
-# 草稿态校验（允许输出 confirmed / pending 交回作者修稿）
+# 终态 1（检出事实问题交回作者返修）：允许输出 confirmed / no_source，校验报告本身与算式合规
 node "<F>/scripts/fact-check.mjs" audit <fact-audit.json> [--surface <surface.json>]
 
-# 交付门禁（退出码 0 方可放行）
+# 终态 2（返修后复核清零终审放行）：audit 与 gate 均须返回退出码 0
 node "<F>/scripts/fact-check.mjs" gate <fact-audit.json> [--surface <surface.json>]
 ```
 
-`gate` 强制执行五项阻断检查，任一不通过即返回非零退出码：
+- **发现真实错误时的收口（终态 1）**：存在 `confirmed` 或 `no_source` 项时，如实写清 `finding` 与 `note` 改稿指引（严禁为了通过 `gate` 将真实错误降级为 `correct` 或擅自标为 `accepted_with_caveat`），通过 `audit`（退出码 `0`）后即交回作者修稿，待改稿后重跑 `surface` 与续检。
+- **终审放行时的门禁（终态 2）**：`gate` 强制执行五项阻断检查，任一不通过即返回非零退出码：
 1. **契约与来源台账整体验证**：校验 `fact-audit/1.1.0` 结构，并连带校验 `source-index.json`（拦截空来源、缺 `provenance`、缺盲区、篡改哈希或非法 `verified_analysis`）。
 2. **成品与预扫指纹绑定**：校验 `artifact.sha256`（原始字节）、`surface.sha256`、`surface.artifact.sha256` 与 `source_index.index_sha256` 一致，且全部台账盲区已完整抄入 `fact-audit.json`。
 3. **孤儿数字全交待**：`unmatched_in_sources[]`（含中文成数）中无遗漏条目，且 `non_factual`/`planned` 有说明、`quoted/correct` 有合法 `evidence`。
