@@ -16,11 +16,11 @@
 **Planners Fact Check** 用“权威来源台账 + 独立核查上下文 + 确定性复算门禁”把关最后一道交付门槛：
 
 ```text
-你的原始资料 / 分析箱已验证结果 + 写好的成品稿件（报告 / PPT 文案 / 长文）
-  → 1. 登记资料台账：分离已读范围与未读缺口，标清来源可信等级，承接分析箱 verified_analysis 并继承盲区
-  → 2. 预扫待核数字与声明：排除二手摘要与格式噪声，把原始资料里搜不到的中英文“孤儿数字”统统揪出来
-  → 3. 独立核查员回源对质：不带作者脑补推理，逐条摊开分子分母与原话语境核对
-  → 4. 交付硬门禁拦错：连带校验来源台账本身，发现未修确认错误、无来源数字或引用二手摘要立即阻断放行
+你的原始资料 / 可继承的分析结果（verified_analysis） + 写好的成品稿件（报告 / PPT 文案 / 长文）
+  → 1. 登记来源台账：分离已读范围与未读缺口，标清来源等级，承接分析箱 verified_analysis 并继承未读盲区
+  → 2. 生成预扫结果：排除二次摘要与格式噪声，把原始资料里搜不到的中英文“孤儿数字”统统揪出来
+  → 3. 独立核查员回源对质：不带作者脑补推理，逐条摊开分子分母与原话语境核对，产出事实核查报告
+  → 4. 交付门禁拦错：连带校验来源台账本身，发现未修确认错误、无来源数字或引用二次摘要立即阻断放行
 ```
 
 - **不自欺欺人**：核查必须在干净独立的上下文完成，不让写稿时的预设结论污染判断。
@@ -73,7 +73,7 @@ npx skills add https://github.com/thePlannerIvan/planners-fact-check --skill pla
 ### 契约与最小统一 CLI 工作流
 
 - 来源台账契约：`contracts/source-index.schema.json`（`source-index/2.1.0`，含 `read_scope`/`gap_scope` 分离与 `verified_analysis`）
-- 事实核查契约：`contracts/fact-audit.schema.json`（严格 `fact-audit/1.1.0`）
+- 事实核查报告契约：`contracts/fact-audit.schema.json`（`fact-audit/1.1.0`）
 
 ```bash
 # 1. 初始化并登记来源台账（所有子命令均支持 --help）
@@ -81,17 +81,17 @@ node scripts/fact-check.mjs ledger init work/source-index.json --source-root ../
 node scripts/fact-check.mjs ledger register work/source-index.json \
   --id src-report --path report.md --kind document --role "主调研报告" --provenance primary --stamp
 
-# 可选：导入分析箱产出的 verified_analysis（自动继承 provenance 上限与全部盲区）
+# 可选：导入分析箱产出的可继承的分析结果（verified_analysis，自动继承 provenance 上限与全部盲区）
 node scripts/fact-check.mjs ledger import-analysis work/source-index.json \
   --from-analysis ../analysis-run --stamp --strict-files
 
-# 2. 预扫核对地图并捕获未在合法来源出现的孤儿数字（含中文成数）
+# 2. 生成预扫结果（surface.json），捕获未在合法来源出现的孤儿数字（含中文成数）
 node scripts/fact-check.mjs surface deliverable.md --source-index work/source-index.json --out work/surface.json
 
-# 3. 由独立上下文核查后产出 work/fact-audit.json（fact-audit/1.1.0）
+# 3. 由独立核查上下文产出事实核查报告 work/fact-audit.json（fact-audit/1.1.0）
 node scripts/fact-check.mjs audit work/fact-audit.json --surface work/surface.json
 
-# 4. 交付硬门禁（连带校验来源台账、指纹绑定、孤儿交待、derived 算式复算与零未解错误）
+# 4. 交付门禁（连带校验来源台账、指纹绑定、孤儿数字交待、derived 算式复算与零未解错误）
 node scripts/fact-check.mjs gate work/fact-audit.json --surface work/surface.json
 ```
 
@@ -99,33 +99,32 @@ node scripts/fact-check.mjs gate work/fact-audit.json --surface work/surface.jso
 
 ```text
 planners-fact-check/
-├── SKILL.md                            # 精炼入口与双分支路由
+├── SKILL.md                            # 入口与双分支路由
 ├── GLOSSARY.md                         # 领域词表
-├── GOTCHAS.md                          # 实测踩坑经验
 ├── contracts/
 │   ├── source-index.schema.json        # source-index/2.1.0 契约
 │   └── fact-audit.schema.json          # fact-audit/1.1.0 契约
 ├── references/
-│   ├── source-ledger.md                # 分支 A：仅维护来源台账规程
-│   ├── fact-audit.md                   # 分支 B：独立核查与门禁规程
-│   └── architecture.md                 # 深模块架构、接缝与工程不变量
+│   ├── source-ledger.md                # 分支 A：来源台账规程
+│   ├── fact-audit.md                   # 分支 B：独立核查与交付门禁规程
+│   └── architecture.md                 # 模块边界、接口接缝与工程不变量
 ├── scripts/
 │   ├── fact-check.mjs                  # 唯一主入口 CLI（ledger / surface / audit / gate）
 │   └── lib/
 │       ├── cli-args.mjs                # 严格参数解析器（显式布尔表 + 未知参数拒收）
 │       ├── source-index-core.mjs       # 来源台账、盲区与 verified_analysis 核心
-│       ├── surface-core.mjs            # 预扫、噪声屏蔽与结构化数值池核心
-│       ├── audit-core.mjs              # 核查校验与交付硬门禁核心
+│       ├── surface-core.mjs            # 预扫结果、噪声屏蔽与结构化数值池核心
+│       ├── audit-core.mjs              # 核查校验与交付门禁核心
 │       ├── derived-calc.mjs            # 无 eval 衍生算式复算器
 │       ├── json-hash.mjs               # 规范化 JSON、流式 SHA-256 与 8KB 二进制探针
 │       ├── atomic-io.mjs               # 同盘文件锁与原子写盘
 │       └── schema-validate.mjs         # 共享 JSON Schema 校验核
 └── evals/
     ├── run.mjs                         # 唯一回归总入口
-    ├── source-index.mjs                # 台账契约回归
-    ├── source-index-cli.mjs            # 台账 CLI 与并发锁回归
-    ├── guardrails.mjs                  # 四条硬护栏回归
-    └── v3-unified-cli.mjs              # 统一 CLI、漏洞封堵与 verified_analysis 回归
+    ├── source-index.mjs                # 来源台账契约回归
+    ├── source-index-cli.mjs            # 来源台账 CLI 与并发锁回归
+    ├── guardrails.mjs                  # 门禁校验回归
+    └── v3-unified-cli.mjs              # 统一 CLI 与 verified_analysis 回归
 ```
 
 ### 回归测试
@@ -154,4 +153,4 @@ node evals/run.mjs
 
 ## English Summary
 
-Planners Fact Check pairs a unified source-ledger manager (`source-index/2.1.0`, including first-class `verified_analysis` handoffs) with an isolated-context fact auditor and strict delivery gate (`fact-audit/1.1.0`). Before final delivery, it inventories provenance and blind spots, flags Arabic and CJK orphan numbers absent from verified sources, deterministically recomputes derived math, and blocks unverified claims or secondary summaries.
+Planners Fact Check pairs a unified Source Index manager (`source-index/2.1.0`, supporting inheritable `verified_analysis` handoffs) with an isolated-context fact auditor and delivery gate (`fact-audit/1.1.0`). Before final delivery, it inventories provenance and blind spots, produces a Pre-scan Result flagging Arabic and CJK orphan numbers absent from verified sources, deterministically recomputes derived math, and blocks unverified claims or secondary summaries.

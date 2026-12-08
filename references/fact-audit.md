@@ -1,21 +1,21 @@
 # 独立事实核查与交付门禁规程（Branch B：`fact-audit/1.1.0`）
 
-适用于在干净独立上下文中执行回源审计与终审门禁的核查子代理。完整命令参数以 `node "<F>/scripts/fact-check.mjs" <surface|audit|gate> --help` 为准。
+适用于在干净独立上下文中执行回源审计与交付`门禁（Gate）`的核查子代理。完整命令参数以 `node "<F>/scripts/fact-check.mjs" <surface|audit|gate> --help` 为准。
 
 ## 独立核查上下文边界
 
-- **隔离原则**：核查员在独立上下文中运行，不参与写作或分析过程；父流程仅提供四项输入：本 Skill 路径、待核成品绝对路径、权威 `source-index.json` 绝对路径、`fact-audit.json` 输出路径。
-- **续检复用**：同项目返修续检优先复用原核查子代理（对照上次成品指纹与读取范围）；若原代理不可恢复或参与过写作，新建独立核查子代理并移交既有 `fact-audit.json`。每次成品、台账或盲区变化后均须重新运行 `surface`、回读受影响段落与来源原文，并用新读取的成品字节重新计算哈希。
+- **隔离原则**：核查员在`独立核查上下文（Independent Audit Context）`中运行，不参与写作或分析过程；父流程仅提供四项输入：本 Skill 路径、待核成品绝对路径、权威 `source-index.json` 绝对路径、`fact-audit.json` 输出路径。
+- **续检复用**：同项目返修续检优先复用原核查子代理（对照上次成品指纹与读取范围）；若原代理不可恢复或参与过写作，新建独立核查子代理并移交既有 `fact-audit.json`。每次成品、来源台账或盲区变化后均须重新运行 `surface`、回读受影响段落与来源原文，并用新读取的成品字节重新计算哈希。
 
-## 四步核查与门禁流程
+## 四步核查与交付门禁流程
 
-### 步骤 1：核验台账与可读来源
+### 步骤 1：核验来源台账与可读来源
 
-1. 先运行 `node "<F>/scripts/fact-check.mjs" ledger validate <source-index.json>` 确认台账有效，并阅读全部非 `unread`/`excluded` 来源原文（或对应的 `audit_companion`、`normalized_table`、`normalized_corpus`、`verified_analysis` 结构化账本）。
-2. 若遇到未提取的二进制来源（如 PDF / Office），先尝试安装或调用提取工具生成可读底账并更新台账；确已尝试仍无法读取时，在台账与本次核查的 `blind_spots[]` 如实写明尝试过的工具、缺口范围与影响。
+1. 运行 `node "<F>/scripts/fact-check.mjs" ledger validate <source-index.json>` 确认台账有效，并阅读全部非 `unread`/`excluded` 来源原文（或对应的`核查底稿（audit_companion）`、`normalized_table`、`normalized_corpus` 与 `verified_analysis` 结构化产物）。
+2. 若遇到尚未提取的二进制来源（如 PDF / Office），先寻找或安装提取工具（如 `pdftotext`、`pypdf`、`pandoc`）生成可读的`核查底稿（audit_companion）`并记录工具名后更新台账；仅在确已尝试后仍无法提取时，在台账与本次核查的 `blind_spots[]` 如实写明尝试过的工具、缺口范围与影响。
 3. 将 `source-index.json` 中的全部 `blind_spots[]` 原样抄入 `fact-audit.json` 的 `blind_spots[]`（保留 `source_id`、`gap_scope`、`reason`、`impact`）。
 
-### 步骤 2：预扫枚举与孤儿数字检测（护栏 1 + 护栏 2）
+### 步骤 2：生成`预扫结果（Pre-scan Result）`与检测`孤儿数字（Orphan Number）`
 
 ```bash
 node "<F>/scripts/fact-check.mjs" surface <成品> \
@@ -25,42 +25,43 @@ node "<F>/scripts/fact-check.mjs" surface <成品> \
 预扫产出关键字段：
 - `artifact.sha256`：成品的标准原始字节 SHA-256（与全库下游工具口径一致）。
 - `surface_sha256`：当前预扫快照指纹，用于将核查结论绑定到当前成品版本。
-- `unmatched_in_sources[]`：在合法可读来源与 `verified_analysis` 结构化产物中均未出现过的阿拉伯数字与中文数字/成数（如 `八成`、`百分之八十`、`三倍`）。
+- `unmatched_in_sources[]`：在合法可读来源与`可继承的分析结果（verified_analysis）`结构化产物中均未出现过的阿拉伯数字与中文数字/成数（如 `八成`、`百分之八十`、`三倍`）。
   - 合法数字池自动排除 `provenance: "summary"`、`unread`、`excluded` 来源，跳过 JSONL 中的哈希与技术 ID，跳过 Markdown 围栏代码块、行内代码、ATX 标题序号与图片/链接目标路径。
   - 对 `verified_analysis` 来源自动消费 `analysis-results.json`、`metrics-ledger.json`、`evidence-index.json` 并做小数/百分数、千分位/万亿及 1–2 位舍入等价归一。
+  - 四位数事实年份（如 `2024`）默认归类为 `quoted` 须照来源核实，不排除为 `non_factual`。
 
-**枚举器能力边界**：预扫仅做字面与数值比对，无法发现「成品省略分母或限定条件」「把一位受访者夸大成多位」「选择性引用而隐去反例」等语义漂移。核查员必须整段回读来源原文，把漏写与语义扭曲列为一等 `suspects[]`。
+**预扫能力边界**：预扫仅做字面与数值比对，无法发现「成品省略分母或限定条件」「把一位受访者夸大成多位」「选择性引用而隐去反例」等语义漂移。核查员必须整段回读来源原文，把漏写限定与语义扭曲列为一等 `suspects[]`。
 
-### 步骤 3：编写 `fact-audit.json`（严格 `fact-audit/1.1.0`）
+### 步骤 3：编写`事实核查报告（Fact Audit）`（`fact-audit.json`）
 
-遵循 `contracts/fact-audit.schema.json` 输出 `contract_version: "fact-audit/1.1.0"`（`fact-audit/1.0.0` 已彻底退役）：
+遵循 `contracts/fact-audit.schema.json` 输出 `contract_version: "fact-audit/1.1.0"`：
 
 - **绑定三元组**：
   - `artifact`: `{ path, sha256 }`（标准原始字节哈希）；
-  - `surface`: `{ path, sha256, unmatched_count }`；
-  - `source_index`: `{ path, index_sha256, read_at }`（`index_sha256` 为索引文件自身的 `index_sha256` 原值，而非某个来源文件哈希）。
-- **逐条交待全部孤儿数字（护栏 2）**：`unmatched_in_sources[]` 中每一项（含 `cjk-number`）都必须在 `suspects[]` 有明确对应项（推荐填写 `surface_id` 显式关联），并归入四类之一：
-  - `derived`：必须摊开 `check` 结构化算式（见护栏 3）；
+  - `surface`: `{ path, sha256, unmatched_count }`（绑定本次 `surface.json`）；
+  - `source_index`: `{ path, index_sha256, read_at }`（`index_sha256` 为 `source-index.json` 自身的 `index_sha256` 原值，而非某个来源文件哈希）。
+- **逐条交待全部孤儿数字**：`unmatched_in_sources[]` 中每一项（含 `cjk-number`）都必须在 `suspects[]` 有明确对应项（推荐填写 `surface_id` 显式关联），并归入四类之一：
+  - `derived`：必须摊开 `check` 结构化算式；
   - `planned`：在 `note` 或 `finding` 写清方案设定出处；
   - `non_factual`：在 `note` 或 `finding` 写清非事实理由；
   - `quoted`：判为 `correct` 时必须附合法非 `summary` 的 `evidence`，否则判 `confirmed` 或 `no_source`。
-- **衍生算式结构化摊开（护栏 3）**：所有 `class === "derived"` 必须填写 `check`：
+- **衍生算式结构化摊开**：所有 `class === "derived"` 必须填写 `check`：
   - 使用 `op`（`ratio` | `pct` | `growth` | `diff` | `sum` | `product`）配 `numerator`/`denominator`/`values`，或使用安全四则表达式 `formula`；
   - 同时填写 `reported`、`recomputed`、`agrees` 与可选 `tolerance`，由内置无 `eval` 解析器确定性复算。
 
-### 步骤 4：草稿校验、返修与交付硬门禁（护栏 3 + 护栏 4）
+### 步骤 4：草稿校验、返修与交付`门禁（Gate）`
 
 ```bash
 # 草稿态校验（允许输出 confirmed / pending 交回作者修稿）
 node "<F>/scripts/fact-check.mjs" audit <fact-audit.json> [--surface <surface.json>]
 
-# 交付硬门禁（退出码 0 方可放行）
+# 交付门禁（退出码 0 方可放行）
 node "<F>/scripts/fact-check.mjs" gate <fact-audit.json> [--surface <surface.json>]
 ```
 
-`gate` 强制执行五道硬阻断，任一不通过即返回非零退出码：
-1. **契约与来源台账整体验证**：硬拒 `fact-audit/1.0.0`（`retired_fact_audit_contract`）；内部直接调用 `validateSourceIndexDoc()` 拦截空来源、缺 `provenance`、缺盲区、篡改哈希或非法 `verified_analysis` 的来源台账（`source_index_invalid`）。
-2. **成品与预扫指纹绑定**：校验 `artifact.sha256`（原始字节）、`surface.sha256`、`surface.artifact.sha256` 与 `source_index.index_sha256` 一致，且全部台账盲区已抄入 `fact-audit.json`。
+`gate` 强制执行五项阻断检查，任一不通过即返回非零退出码：
+1. **契约与来源台账整体验证**：校验 `fact-audit/1.1.0` 结构，并连带校验 `source-index.json`（拦截空来源、缺 `provenance`、缺盲区、篡改哈希或非法 `verified_analysis`）。
+2. **成品与预扫指纹绑定**：校验 `artifact.sha256`（原始字节）、`surface.sha256`、`surface.artifact.sha256` 与 `source_index.index_sha256` 一致，且全部台账盲区已完整抄入 `fact-audit.json`。
 3. **孤儿数字全交待**：`unmatched_in_sources[]`（含中文成数）中无遗漏条目，且 `non_factual`/`planned` 有说明、`quoted/correct` 有合法 `evidence`。
 4. **衍生算式脚本复算**：`derived` 缺 `check`、复算值与 `recomputed` 不符、或 `reported`/`agrees`/`verdict` 矛盾均直接阻断。
 5. **来源上限与零未解错误**：禁止引用不存在的 `source_id` 或 `provenance: "summary"` 来源作证据；拦截全部 `pending`、`confirmed`（`confirmed_unresolved`）与 `no_source`（`no_source_unresolved`）。仅当用户真人明确拍板并记录 `verdict: "accepted_with_caveat"`、`decided_by: "human"` 与非空 `note` 时方可放行。
