@@ -9,6 +9,16 @@
 
 ---
 
+<p align="center">
+  <a href="https://demyth.info/skills/#planners-fact-check" title="在 Planner's Desk 展厅查看完整说明与安装">
+    <img src="https://demyth.info/skills/media/planners-fact-check-preview-v1.webp" alt="Planners Fact Check 产品交互演示：独立核查，专抓数字漂移" width="100%" />
+  </a>
+</p>
+
+<p align="center">
+  <em>独立核查，专抓数字漂移：对照一手来源台账 · 只报可疑项 · <a href="https://demyth.info/skills/#planners-fact-check">在 Planner's Desk 展厅查看完整说明与安装 ↗</a></em>
+</p>
+
 ## 一句话看懂：它帮你做什么
 
 让写稿的同一个 AI 自己“顺手检查一下数字对不对”，几乎一定会放水——因为它会用自己刚才编出来的推理逻辑去附和自己。
