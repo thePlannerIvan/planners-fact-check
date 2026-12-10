@@ -25,8 +25,8 @@ _Avoid_: 来源台账、核查底稿、预扫结果、账本
 _Avoid_: `record_id`、`evidence_id`、行号、文件路径
 
 **来源等级（Provenance）**:
-对材料几手性质与可引用上限的四级受控枚举，限定为 `primary`（一手原文）、`secondary`（二手分析）、`press`（媒体通稿）与 `summary`（二次摘要，仅作检索线索、严禁作为结论证据）。
-_Avoid_: 用文件哈希替代可信度、`computation_trace`、`derived`、`unverified`
+表征材料证据血统与可引用上限的三值受控枚举（`source-index/3.0.0`），限定为 `source`（用户或调研直接提供的原始输入资料）、`verified_derived`（经分析箱确定性门禁核验并显式挂链回上游原始 `source_id` 的加工产物，仅配对 `audit_layer.mode: "verified_analysis"`）与 `unverified_summary`（无原件支撑的摘要或笔记，仅作检索线索、严禁作为结论证据）。旧版 `source-index/2.1.0` 四级枚举（`primary`/`secondary`/`press`/`summary`）仅作只读兼容并映射提示。
+_Avoid_: 用文件哈希替代可信度、`computation_trace`、`primary`、`secondary`、`press`、`summary`、`derived`、`unverified`
 
 **已读范围（read_scope）**:
 单个来源在本次工作中实际完成核读或纳入分析的明确区间（如页码、工作表、抽样比例或时间段），仅记录已覆盖部分。
@@ -41,11 +41,11 @@ _Avoid_: `read_scope`、已读范围、笼统的 `scope`
 _Avoid_: 口头免责、普通局限备注
 
 **可继承的分析结果（verified_analysis）**:
-`来源台账（Source Index）`中的结构化交接条目，表征由定性或定量分析箱经确定性校验产出的分析结果与证据集合；它显式绑定上游原始 `source_id`，继承上游`来源等级（Provenance）`上限与全部`未读盲区（Blind Spot）`，供下游提案与逐页核查无缝接力。
-_Avoid_: 二次摘要（`summary`）、普通二手报告、孤立中间稿
+`来源台账（Source Index）`中的结构化交接条目，表征由定性或定量分析箱经确定性校验产出的分析结果与证据集合；它显式绑定上游原始 `source_id`，按最差兜底签发 `verified_derived` 或 `unverified_summary`（绝不混源洗白，严禁包含 `unread`/`excluded` 上游）并跨多层递归继承全部`未读盲区（Blind Spot）`，供下游提案与逐页核查无缝接力。
+_Avoid_: 无原件摘要（`unverified_summary`）、普通二手报告、孤立中间稿
 
 **孤儿数字（Orphan Number）**:
-成品文本中出现、但在已登记合法可读来源（排除 `summary`、`unread`、`excluded`）与`可继承的分析结果（verified_analysis）`中一次都未出现过的数值表达（含阿拉伯数字与中文成数）；它不是自动判错标记，而是要求核查员在交付前逐条给出算式或归类的强制待交待项。
+成品文本中出现、但在已登记合法可读来源（排除 `unverified_summary`、`unread`、`excluded`）与`可继承的分析结果（verified_analysis）`中一次都未出现过的数值表达（含带正负号的阿拉伯数字与中文复合数字/成数）；它不是自动判错标记，而是要求核查员在交付前逐条给出算式或归类的强制待交待项。
 _Avoid_: 自动判错数字
 
 **独立核查上下文（Independent Audit Context）**:

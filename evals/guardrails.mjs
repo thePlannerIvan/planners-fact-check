@@ -1,27 +1,17 @@
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
+import { runFactCheck as runFactCheckApi } from '../scripts/api.mjs';
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-const ROOT = resolve(HERE, '..');
-const FACT_CHECK = join(ROOT, 'scripts', 'fact-check.mjs');
 const sha = (buf) => createHash('sha256').update(buf).digest('hex');
 
-function runFactCheck(args) {
-  const r = spawnSync(process.execPath, [FACT_CHECK, ...args], { encoding: 'utf8' });
-  let parsed = null;
-  try {
-    parsed = JSON.parse(r.stdout);
-  } catch {
-    /* non-JSON */
-  }
-  return { code: r.status, out: parsed, stdout: r.stdout, stderr: r.stderr };
+async function runFactCheck(args) {
+  const r = await runFactCheckApi(args);
+  return { code: r.status, out: r.json, stdout: r.stdout, stderr: r.stderr };
 }
 
-export function runGuardrailEvals({ ok, bad }) {
+export async function runGuardrailEvals({ ok, bad }) {
   const rootDir = mkdtempSync(join(tmpdir(), 'factcheck-guardrails-'));
   console.log('\n=== 四条轻护栏 · TDD 回归 ===');
 
@@ -33,7 +23,7 @@ export function runGuardrailEvals({ ok, bad }) {
       '年度目标是明年在华东华南西南西北全面落地渠道铺货工程，而本次盲测调研显示八成受访者最关注续航。\n本季度同比去年增长八成。\n',
       'utf8',
     );
-    const r = runFactCheck(['surface', f]);
+    const r = await runFactCheck(['surface', f]);
     const cands = r.out?.candidates || [];
     const c1 = cands.find((c) => c.location.line === 1 && c.surface === '八成');
     const c2 = cands.find((c) => c.location.line === 2 && c.surface === '八成');
@@ -50,8 +40,8 @@ export function runGuardrailEvals({ ok, bad }) {
     const f2 = join(rootDir, 'surf-b.md');
     writeFileSync(f1, '销量 100 台。\n', 'utf8');
     writeFileSync(f2, '销量 200 台。\n', 'utf8');
-    const r1 = runFactCheck(['surface', f1]);
-    const r2 = runFactCheck(['surface', f2]);
+    const r1 = await runFactCheck(['surface', f1]);
+    const r2 = await runFactCheck(['surface', f2]);
     if (
       r1.code === 0
       && /^[a-f0-9]{64}$/.test(r1.out?.surface_sha256 || '')
@@ -75,25 +65,25 @@ export function runGuardrailEvals({ ok, bad }) {
     writeFileSync(join(work, 'sources', 'c.pdf'), Buffer.from('%PDF-1.4\x00\x02rawbinaryonly'));
 
     const idxPath = join(work, 'source-index.json');
-    runFactCheck(['ledger', 'init', idxPath, '--source-root', 'sources']);
-    runFactCheck(['ledger', 'register', idxPath, '--id', 'src-a', '--path', 'a.md', '--kind', 'document', '--role', '文本来源', '--provenance', 'primary']);
-    runFactCheck([
+    await runFactCheck(['ledger', 'init', idxPath, '--source-root', 'sources']);
+    await runFactCheck(['ledger', 'register', idxPath, '--id', 'src-a', '--path', 'a.md', '--kind', 'document', '--role', '文本来源', '--provenance', 'source']);
+    await runFactCheck([
       'ledger', 'register', idxPath, '--id', 'src-b', '--path', 'b.pdf', '--kind', 'document',
-      '--role', '审计副本来源', '--provenance', 'primary', '--mode', 'audit_companion',
+      '--role', '审计副本来源', '--provenance', 'source', '--mode', 'audit_companion',
       '--audit-path', 'audit/b.txt', '--audit-method', 'pdftotext-layout', '--anchor-marks', '=== PAGE n ===',
     ]);
-    runFactCheck([
+    await runFactCheck([
       'ledger', 'register', idxPath, '--id', 'src-c-bin', '--path', 'c.pdf', '--kind', 'document',
-      '--role', '无副本二进制', '--provenance', 'secondary',
+      '--role', '无副本二进制', '--provenance', 'source',
     ]);
-    runFactCheck([
+    await runFactCheck([
       'ledger', 'register', idxPath, '--id', 'src-d-unread', '--path', 'missing-huge.mp4', '--kind', 'media',
       '--coverage', 'unread', '--reason', '未读', '--impact', '缺视频内容', '--stamp',
     ]);
 
     const artifact = join(work, 'draft.md');
     writeFileSync(artifact, '2024 年销量 1,200 台，复购人数 20 人，总营收 1188000 元，预计目标 5000 台。\n', 'utf8');
-    const r = runFactCheck(['surface', artifact, '--source-index', idxPath]);
+    const r = await runFactCheck(['surface', artifact, '--source-index', idxPath]);
     const unmatchedSurfaces = (r.out?.unmatched_in_sources || []).map((u) => u.surface);
     const skippedIds = (r.out?.source_index?.skipped_sources || []).map((s) => s.source_id);
     if (
@@ -119,7 +109,7 @@ export function runGuardrailEvals({ ok, bad }) {
       '---\nformat: 纯净 Markdown 稿\nversion: 2\ndoc: by-page\nproject: AnchorSkipTest\n---\n\n# 一、销量 <!-- b:9912ab -->\n\n2024 年销量 1200 台。 <!-- b:884412 -->\n',
       'utf8',
     );
-    const fmRes = runFactCheck(['surface', fmArtifact, '--source-index', idxPath]);
+    const fmRes = await runFactCheck(['surface', fmArtifact, '--source-index', idxPath]);
     const fmSurfaces = (fmRes.out?.candidates || []).map((c) => c.surface);
     if (
       fmRes.code === 0
@@ -142,9 +132,9 @@ export function runGuardrailEvals({ ok, bad }) {
     writeFileSync(join(work, 'sources', 'digest.md'), '摘要称市场规模 999 亿。\n', 'utf8');
 
     const idxPath = join(work, 'source-index.json');
-    runFactCheck(['ledger', 'init', idxPath, '--source-root', 'sources']);
-    runFactCheck(['ledger', 'register', idxPath, '--id', 'src-primary', '--path', 'primary.md', '--kind', 'document', '--role', '一手调研', '--provenance', 'primary']);
-    runFactCheck(['ledger', 'register', idxPath, '--id', 'src-digest', '--path', 'digest.md', '--kind', 'document', '--role', '二手摘要线索', '--provenance', 'summary', '--stamp']);
+    await runFactCheck(['ledger', 'init', idxPath, '--source-root', 'sources']);
+    await runFactCheck(['ledger', 'register', idxPath, '--id', 'src-primary', '--path', 'primary.md', '--kind', 'document', '--role', '原始调研', '--provenance', 'source']);
+    await runFactCheck(['ledger', 'register', idxPath, '--id', 'src-digest', '--path', 'digest.md', '--kind', 'document', '--role', '无原件摘要线索', '--provenance', 'unverified_summary', '--stamp']);
     const idxDoc = JSON.parse(readFileSync(idxPath, 'utf8'));
 
     const artifactPath = join(work, 'deliverable.md');
@@ -156,7 +146,7 @@ export function runGuardrailEvals({ ok, bad }) {
     const artSha = sha(readFileSync(artifactPath));
 
     const surfPath = join(work, 'surface.json');
-    runFactCheck(['surface', artifactPath, '--source-index', idxPath, '--out', surfPath]);
+    await runFactCheck(['surface', artifactPath, '--source-index', idxPath, '--out', surfPath]);
     const surfDoc = JSON.parse(readFileSync(surfPath, 'utf8'));
     // Expected unmatched: 65 (line 1, derived), 12 (line 1, derived), 5000 (line 2, planned)
     const u65 = surfDoc.unmatched_in_sources.find((u) => u.surface === '65');
@@ -210,7 +200,7 @@ export function runGuardrailEvals({ ok, bad }) {
       ...over,
     });
 
-    const checkGate = (name, doc, extraArgs = []) => {
+    const checkGate = async (name, doc, extraArgs = []) => {
       const p = join(work, `${name}.json`);
       writeFileSync(p, JSON.stringify(doc, null, 2));
       return runFactCheck(['gate', p, ...extraArgs]);
@@ -219,7 +209,7 @@ export function runGuardrailEvals({ ok, bad }) {
 
     // Full valid pass
     {
-      const res = checkGate('v11-ok', baseAudit());
+      const res = await checkGate('v11-ok', baseAudit());
       if (res.code === 0 && res.out?.valid === true) ok('fact-audit/1.1.0 全护栏合规样例 → --gate 放行');
       else bad(`v11 合规样例未放行：code=${res.code} errors=${JSON.stringify(res.out?.errors)}`);
     }
@@ -228,24 +218,24 @@ export function runGuardrailEvals({ ok, bad }) {
     {
       const noSurf = baseAudit();
       delete noSurf.surface;
-      const r1 = checkGate('no-surf', noSurf);
+      const r1 = await checkGate('no-surf', noSurf);
       if (r1.code !== 0 && errCodes(r1).includes('surface_required')) ok('护栏 1：1.1.0 缺 surface → surface_required');
       else bad(`缺 surface 未拦：${JSON.stringify(errCodes(r1))}`);
 
       const badSurfSha = baseAudit({ surface: { path: 'surface.json', sha256: 'e'.repeat(64) } });
-      const r2 = checkGate('bad-surf-sha', badSurfSha);
+      const r2 = await checkGate('bad-surf-sha', badSurfSha);
       if (r2.code !== 0 && errCodes(r2).includes('surface_sha256_mismatch')) ok('护栏 1：surface.sha256 不一致 → surface_sha256_mismatch');
       else bad(`surface.sha256 不一致未拦：${JSON.stringify(errCodes(r2))}`);
 
       const wrongArtSurfPath = join(work, 'wrong-surface.json');
       writeFileSync(wrongArtSurfPath, JSON.stringify({ ...surfDoc, artifact: { path: 'other.md', sha256: 'f'.repeat(64) }, surface_sha256: 'a'.repeat(64) }));
       const wrongArt = baseAudit({ surface: { sha256: 'a'.repeat(64) } });
-      const r3 = checkGate('wrong-art-surf', wrongArt, ['--surface', wrongArtSurfPath]);
+      const r3 = await checkGate('wrong-art-surf', wrongArt, ['--surface', wrongArtSurfPath]);
       if (r3.code !== 0 && errCodes(r3).includes('surface_artifact_mismatch')) ok('护栏 1：surface.artifact.sha256 与成品不一致 → surface_artifact_mismatch');
       else bad(`surface.artifact.sha256 不一致未拦：${JSON.stringify(errCodes(r3))}`);
 
       const pathlessFakeSurf = baseAudit({ surface: { sha256: surfDoc.surface_sha256 } });
-      const r4 = checkGate('pathless-surf', pathlessFakeSurf);
+      const r4 = await checkGate('pathless-surf', pathlessFakeSurf);
       if (r4.code !== 0 && errCodes(r4).includes('surface_file_required')) {
         ok('护栏 1：仅填 surface.sha256 却缺 path 与 --surface 在 --gate 阻断 → surface_file_required');
       } else {
@@ -253,10 +243,10 @@ export function runGuardrailEvals({ ok, bad }) {
       }
 
       const noIndexSurfPath = join(work, 'no-index-surface.json');
-      runFactCheck(['surface', artifactPath, '--out', noIndexSurfPath]);
+      await runFactCheck(['surface', artifactPath, '--out', noIndexSurfPath]);
       const noIndexSurfDoc = JSON.parse(readFileSync(noIndexSurfPath, 'utf8'));
       const noIndexAudit = baseAudit({ surface: { path: noIndexSurfPath, sha256: noIndexSurfDoc.surface_sha256 } });
-      const r5 = checkGate('no-index-surf', noIndexAudit);
+      const r5 = await checkGate('no-index-surf', noIndexAudit);
       if (r5.code !== 0 && errCodes(r5).includes('surface_unmatched_missing')) {
         ok('护栏 2：fact-check surface 未传 --source-index 在 gate 阻断 → surface_unmatched_missing');
       } else {
@@ -268,19 +258,19 @@ export function runGuardrailEvals({ ok, bad }) {
     {
       const dropped = baseAudit();
       dropped.suspects = dropped.suspects.slice(0, 2); // omitted u5000!
-      const r1 = checkGate('orphan-omitted', dropped);
+      const r1 = await checkGate('orphan-omitted', dropped);
       if (r1.code !== 0 && errCodes(r1).includes('unmatched_number_unaccounted')) ok('护栏 2：遗漏孤儿数字 5000 未交待 → unmatched_number_unaccounted');
       else bad(`遗漏孤儿数字未拦：${JSON.stringify(errCodes(r1))}`);
 
       const blankNonFactual = baseAudit();
       blankNonFactual.suspects[2] = { id: u5000.id, surface: '5000', location: { line: 2 }, kind: 'unsourced', class: 'non_factual', verdict: 'correct' };
-      const r2 = checkGate('orphan-nonfactual-nonote', blankNonFactual);
+      const r2 = await checkGate('orphan-nonfactual-nonote', blankNonFactual);
       if (r2.code !== 0 && errCodes(r2).includes('orphan_non_factual_without_note')) ok('护栏 2：孤儿数字标 non_factual 却无说明 → orphan_non_factual_without_note');
       else bad(`non_factual 无说明未拦：${JSON.stringify(errCodes(r2))}`);
 
       const bareQuoted = baseAudit();
       bareQuoted.suspects[2] = { id: u5000.id, surface: '5000', location: { line: 2 }, kind: 'unsourced', class: 'quoted', verdict: 'correct', note: '其实有' };
-      const r3 = checkGate('orphan-quoted-noev', bareQuoted);
+      const r3 = await checkGate('orphan-quoted-noev', bareQuoted);
       if (r3.code !== 0 && errCodes(r3).includes('orphan_quoted_without_evidence')) ok('护栏 2：孤儿数字标 quoted/correct 却无 evidence → orphan_quoted_without_evidence');
       else bad(`orphan quoted 无 evidence 未拦：${JSON.stringify(errCodes(r3))}`);
     }
@@ -289,32 +279,32 @@ export function runGuardrailEvals({ ok, bad }) {
     {
       const noCheck = baseAudit();
       delete noCheck.suspects[0].check;
-      const r1 = checkGate('derived-nocheck', noCheck);
+      const r1 = await checkGate('derived-nocheck', noCheck);
       if (r1.code !== 0 && errCodes(r1).includes('derived_without_check')) ok('护栏 3：derived 在 --gate 缺 check → derived_without_check');
       else bad(`derived 缺 check 未拦：${JSON.stringify(errCodes(r1))}`);
 
       const badRecomp = baseAudit();
       badRecomp.suspects[0].check = { op: 'pct', numerator: 78, denominator: 120, reported: '66%', recomputed: '66%', agrees: true };
-      const r2 = checkGate('derived-bad-recomp', badRecomp);
+      const r2 = await checkGate('derived-bad-recomp', badRecomp);
       if (r2.code !== 0 && errCodes(r2).includes('derived_recompute_mismatch')) ok('护栏 3：78/120 伪造 recomputed=66% 被脚本复算抓出 → derived_recompute_mismatch');
       else bad(`伪造 recomputed 未拦：${JSON.stringify(errCodes(r2))}`);
 
       const badReported = baseAudit();
       badReported.suspects[0].check = { op: 'pct', numerator: 78, denominator: 120, reported: '78%', recomputed: '65%', agrees: true };
-      const r3 = checkGate('derived-bad-reported', badReported);
+      const r3 = await checkGate('derived-bad-reported', badReported);
       if (r3.code !== 0 && errCodes(r3).includes('derived_mismatch')) ok('护栏 3：reported 78% 与 recomputed 65% 不符却写 agrees=true → derived_mismatch');
       else bad(`agrees=true 矛盾未拦：${JSON.stringify(errCodes(r3))}`);
 
       const falseAgreeOnCorrect = baseAudit();
       falseAgreeOnCorrect.suspects[0].check = { op: 'pct', numerator: 78, denominator: 120, reported: '78%', recomputed: '65%', agrees: false };
       falseAgreeOnCorrect.suspects[0].verdict = 'correct';
-      const r4 = checkGate('derived-false-correct', falseAgreeOnCorrect);
+      const r4 = await checkGate('derived-false-correct', falseAgreeOnCorrect);
       if (r4.code !== 0 && errCodes(r4).includes('derived_mismatch')) ok('护栏 3：agrees=false 却判 verdict=correct → derived_mismatch');
       else bad(`agrees=false 配 verdict=correct 未拦：${JSON.stringify(errCodes(r4))}`);
 
       const evilFormula = baseAudit();
       evilFormula.suspects[0].check = { formula: 'process.exit(1)', reported: '65', recomputed: '65', agrees: true };
-      const r5 = checkGate('derived-evil-formula', evilFormula);
+      const r5 = await checkGate('derived-evil-formula', evilFormula);
       if (r5.code !== 0 && errCodes(r5).includes('derived_formula_invalid')) ok('护栏 3：安全表达式解析器拒绝非算术语句（无 eval）→ derived_formula_invalid');
       else bad(`非法 formula 处理异常：code=${r5.code} err=${JSON.stringify(errCodes(r5))}`);
 
@@ -324,48 +314,48 @@ export function runGuardrailEvals({ ok, bad }) {
         { id: 'd-sum', surface: '60', kind: 'miscalc', class: 'derived', verdict: 'correct', check: { op: 'sum', values: [10, 20, 30], reported: 60, recomputed: 60, agrees: true } },
         { id: 'd-diff', surface: '65', kind: 'miscalc', class: 'derived', verdict: 'correct', check: { op: 'diff', numerator: 100, denominator: 35, reported: 65, recomputed: 65, agrees: true } },
         { id: 'd-prod', surface: '1200', kind: 'miscalc', class: 'derived', verdict: 'correct', check: { op: 'product', values: [12, 100], reported: 1200, recomputed: 1200, agrees: true } },
-        { id: 'd-tol', surface: '0.67', kind: 'miscalc', class: 'derived', verdict: 'correct', check: { op: 'ratio', numerator: 2, denominator: 3, reported: '0.67', recomputed: '0.67', tolerance: 0.01, agrees: true } },
+        { id: 'd-round', surface: '0.67', kind: 'miscalc', class: 'derived', verdict: 'correct', check: { op: 'ratio', numerator: 2, denominator: 3, reported: '0.67', recomputed: '0.67', agrees: true } },
       );
-      const r6 = checkGate('derived-multiops', multiOps);
-      if (r6.code === 0) ok('护栏 3：formula / sum / diff / product / ratio+tolerance 全部脚本复算通过');
+      const r6 = await checkGate('derived-multiops', multiOps);
+      if (r6.code === 0) ok('护栏 3：formula / sum / diff / product / ratio(自动末位精度) 全部脚本复算通过');
       else bad(`多算子 derived 复算未通过：${JSON.stringify(r6.out?.errors)}`);
     }
 
     // Slice L: Guardrail 4 (index_sha256 required, unknown source, summary rejection, confirmed/no_source block)
     {
       const noIdxSha = baseAudit({ source_index: { path: 'source-index.json', index_sha256: null, read_at: '2026-11-24' } });
-      const r1 = checkGate('no-idx-sha', noIdxSha);
+      const r1 = await checkGate('no-idx-sha', noIdxSha);
       if (r1.code !== 0 && errCodes(r1).includes('index_sha256_required')) ok('护栏 4：--gate 缺 index_sha256 → index_sha256_required');
       else bad(`缺 index_sha256 未拦：${JSON.stringify(errCodes(r1))}`);
 
       const ghostSrc = baseAudit();
       ghostSrc.suspects[0].evidence = { source_id: 'src-ghost', anchor: { kind: 'line', value: '1' } };
-      const r2 = checkGate('ghost-src', ghostSrc);
+      const r2 = await checkGate('ghost-src', ghostSrc);
       if (r2.code !== 0 && errCodes(r2).includes('unknown_evidence_source')) ok('护栏 4：evidence.source_id 不存在 → unknown_evidence_source');
       else bad(`不存在 source_id 未拦：${JSON.stringify(errCodes(r2))}`);
 
       const sumCite = baseAudit();
       sumCite.suspects[0].evidence = { source_id: 'src-digest', anchor: { kind: 'line', value: '1' } };
-      const r3 = checkGate('summary-cite', sumCite);
-      if (r3.code !== 0 && errCodes(r3).includes('summary_cited_as_evidence')) ok('护栏 4：引用 provenance=summary 来源作证据 → summary_cited_as_evidence');
+      const r3 = await checkGate('summary-cite', sumCite);
+      if (r3.code !== 0 && errCodes(r3).includes('summary_cited_as_evidence')) ok('护栏 4：引用 provenance=unverified_summary 来源作证据 → summary_cited_as_evidence');
       else bad(`引用 summary 未拦：${JSON.stringify(errCodes(r3))}`);
 
       const confirmedUnres = baseAudit();
       confirmedUnres.suspects.push({ id: 'err1', surface: '2024', kind: 'drifting', class: 'quoted', verdict: 'confirmed', note: '待改正文' });
-      const r4 = checkGate('confirmed-block', confirmedUnres);
+      const r4 = await checkGate('confirmed-block', confirmedUnres);
       if (r4.code !== 0 && errCodes(r4).includes('confirmed_unresolved')) ok('护栏 4：未修正 confirmed 项在 --gate 阻断 → confirmed_unresolved');
       else bad(`confirmed 未阻断 --gate：${JSON.stringify(errCodes(r4))}`);
 
       const noSrcUnres = baseAudit();
       noSrcUnres.suspects.push({ id: 'ns1', surface: '市场很大', kind: 'unsourced', class: 'quoted', verdict: 'no_source', note: '未找到来源' });
-      const r5 = checkGate('nosource-block', noSrcUnres);
+      const r5 = await checkGate('nosource-block', noSrcUnres);
       if (r5.code !== 0 && errCodes(r5).includes('no_source_unresolved')) ok('护栏 4：未处理 no_source 项在 --gate 阻断 → no_source_unresolved');
       else bad(`no_source 未阻断 --gate：${JSON.stringify(errCodes(r5))}`);
 
       // Draft mode allows confirmed (audit subcommand) so checker can report issues for fixing
       const draftPath = join(work, 'draft-confirmed.json');
       writeFileSync(draftPath, JSON.stringify(confirmedUnres, null, 2));
-      const rDraft = runFactCheck(['audit', draftPath]);
+      const rDraft = await runFactCheck(['audit', draftPath]);
       if (rDraft.code === 0 && rDraft.out?.confirmed === 1) ok('fact-audit/1.1.0 草稿模式允许输出 confirmed（仅 --gate 拦截）');
       else bad(`草稿模式不应阻断 confirmed：code=${rDraft.code} errors=${JSON.stringify(rDraft.out?.errors)}`);
 
@@ -375,13 +365,13 @@ export function runGuardrailEvals({ ok, bad }) {
         id: u5000.id, surface: '5000', location: { line: 2 }, kind: 'unsourced', class: 'planned',
         verdict: 'accepted_with_caveat', decided_by: 'human', note: '用户确认按管理层预算口径保留',
       };
-      const rCaveat = checkGate('human-caveat', humanCaveat);
+      const rCaveat = await checkGate('human-caveat', humanCaveat);
       if (rCaveat.code === 0) ok('护栏 4：人类裁定 accepted_with_caveat（含理由）在 --gate 放行');
       else bad(`人类 caveat 放行异常：${JSON.stringify(rCaveat.out?.errors)}`);
 
       // Embedded unmatched_ids without surface file on disk still checks orphan accounting
       const embeddedOrphan = baseAudit({ surface: { sha256: surfDoc.surface_sha256, unmatched_ids: ['c99'] } });
-      const rEmb = checkGate('embedded-orphan', embeddedOrphan);
+      const rEmb = await checkGate('embedded-orphan', embeddedOrphan);
       if (rEmb.code !== 0 && errCodes(rEmb).includes('unmatched_number_unaccounted')) {
         ok('护栏 2：仅内嵌 surface.unmatched_ids 未交待同样被 --gate 拦住');
       } else {
@@ -397,8 +387,8 @@ export function runGuardrailEvals({ ok, bad }) {
     writeFileSync(join(work, 'sources', 'src.md'), '2024 年销量 1200 台。\n', 'utf8');
 
     const idxPath = join(work, 'source-index.json');
-    runFactCheck(['ledger', 'init', idxPath, '--source-root', 'sources']);
-    runFactCheck(['ledger', 'register', idxPath, '--id', 'src-1', '--path', 'src.md', '--kind', 'document', '--role', '主数据源', '--provenance', 'primary', '--stamp']);
+    await runFactCheck(['ledger', 'init', idxPath, '--source-root', 'sources']);
+    await runFactCheck(['ledger', 'register', idxPath, '--id', 'src-1', '--path', 'src.md', '--kind', 'document', '--role', '主数据源', '--provenance', 'source', '--stamp']);
     const idxDoc = JSON.parse(readFileSync(idxPath, 'utf8'));
 
     const pureMd = [
@@ -423,7 +413,7 @@ export function runGuardrailEvals({ ok, bad }) {
     writeFileSync(purePath, pureMd, 'utf8');
 
     const pureSurfPath = join(work, 'pure-surface.json');
-    const pureSurfRes = runFactCheck(['surface', purePath, '--source-index', idxPath, '--out', pureSurfPath]);
+    const pureSurfRes = await runFactCheck(['surface', purePath, '--source-index', idxPath, '--out', pureSurfPath]);
 
     if (
       pureSurfRes.code === 0
@@ -448,7 +438,7 @@ export function runGuardrailEvals({ ok, bad }) {
     };
     writeFileSync(auditPath, JSON.stringify(auditDoc, null, 2));
 
-    const gateClean = runFactCheck(['gate', auditPath]);
+    const gateClean = await runFactCheck(['gate', auditPath]);
     if (gateClean.code === 0) {
       ok('纯净 .md 在标准原始字节哈希下通过 gate');
     } else {
@@ -457,7 +447,7 @@ export function runGuardrailEvals({ ok, bad }) {
 
     // Any byte modification (including trailing HTML comments) changes SHA-256 and triggers artifact_changed
     writeFileSync(purePath, pureMd.replace('2024 年销量 1200 台', '2024 年销量 1300 台'), 'utf8');
-    const gateAfterEdit = runFactCheck(['gate', auditPath]);
+    const gateAfterEdit = await runFactCheck(['gate', auditPath]);
     if (gateAfterEdit.code !== 0 && gateAfterEdit.out?.errors?.some((e) => e.code === 'artifact_changed')) {
       ok('纯净 .md 修改内容后 gate 准确拦截 artifact_changed');
     } else {
@@ -475,7 +465,7 @@ export function runGuardrailEvals({ ok, bad }) {
       blind_spots: [],
       suspects: [],
     }, null, 2));
-    const legacyGate = runFactCheck(['gate', legacyAuditPath]);
+    const legacyGate = await runFactCheck(['gate', legacyAuditPath]);
     if (legacyGate.code !== 0 && legacyGate.out?.errors?.some((e) => e.code === 'retired_fact_audit_contract')) {
       ok('旧版 fact-audit/1.0.0 彻底退役，--gate 明确返回 retired_fact_audit_contract');
     } else {

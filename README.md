@@ -82,26 +82,26 @@ npx skills add https://github.com/thePlannerIvan/planners-fact-check --skill pla
 
 ### 契约与最小统一 CLI 工作流
 
-- 来源台账契约：`contracts/source-index.schema.json`（`source-index/2.1.0`，含 `read_scope`/`gap_scope` 分离与 `verified_analysis`）
+- 来源台账契约：`contracts/source-index.schema.json`（`source-index/3.0.0`，血统式三值 `source` / `verified_derived` / `unverified_summary`，只读兼容 `2.1.0` / `2.0.0`）
 - 事实核查报告契约：`contracts/fact-audit.schema.json`（`fact-audit/1.1.0`）
 
 ```bash
 # 1. 初始化并登记来源台账（所有子命令均支持 --help）
 node scripts/fact-check.mjs ledger init work/source-index.json --source-root ../raw
 node scripts/fact-check.mjs ledger register work/source-index.json \
-  --id src-report --path report.md --kind document --role "主调研报告" --provenance primary --stamp
+  --id src-report --path report.md --kind document --role "主调研报告" --provenance source --stamp
 
-# 可选：导入分析箱产出的可继承的分析结果（verified_analysis，自动继承 provenance 上限与全部盲区）
+# 可选：导入分析箱产出的可继承的分析结果（verified_analysis，按最差兜底签发 verified_derived / unverified_summary 并递归继承全部盲区）
 node scripts/fact-check.mjs ledger import-analysis work/source-index.json \
   --from-analysis ../analysis-run --stamp --strict-files
 
-# 2. 生成预扫结果（surface.json），捕获未在合法来源出现的孤儿数字（含中文成数）
+# 2. 生成预扫结果（surface.json），捕获未在合法来源出现的孤儿数字（含负号与中文复合数字/成数）
 node scripts/fact-check.mjs surface deliverable.md --source-index work/source-index.json --out work/surface.json
 
 # 3. 由独立核查上下文产出事实核查报告 work/fact-audit.json（fact-audit/1.1.0）
 node scripts/fact-check.mjs audit work/fact-audit.json --surface work/surface.json
 
-# 4. 交付门禁（连带校验来源台账、指纹绑定、孤儿数字交待、derived 算式复算与零未解错误）
+# 4. 交付门禁（连带校验来源台账、重算预扫规范哈希、孤儿数字交待、无放水 derived 算式复算与零未解错误）
 node scripts/fact-check.mjs gate work/fact-audit.json --surface work/surface.json
 ```
 
@@ -112,7 +112,7 @@ planners-fact-check/
 ├── SKILL.md                            # 入口与双分支路由
 ├── GLOSSARY.md                         # 领域词表
 ├── contracts/
-│   ├── source-index.schema.json        # source-index/2.1.0 契约
+│   ├── source-index.schema.json        # source-index/3.0.0 契约（只读兼容 2.1.0 / 2.0.0）
 │   └── fact-audit.schema.json          # fact-audit/1.1.0 契约
 ├── references/
 │   ├── source-ledger.md                # 分支 A：来源台账规程
@@ -134,7 +134,8 @@ planners-fact-check/
     ├── source-index.mjs                # 来源台账契约回归
     ├── source-index-cli.mjs            # 来源台账 CLI 与并发锁回归
     ├── guardrails.mjs                  # 门禁校验回归
-    └── v3-unified-cli.mjs              # 统一 CLI 与 verified_analysis 回归
+    ├── v3-unified-cli.mjs              # 统一 CLI 与 verified_analysis 回归
+    └── hardening.test.mjs              # 信任根加固与 source-index/3.0.0 专项回归
 ```
 
 ### 回归测试
@@ -163,4 +164,4 @@ node evals/run.mjs
 
 ## English Summary
 
-Planners Fact Check pairs a unified Source Index manager (`source-index/2.1.0`, supporting inheritable `verified_analysis` handoffs) with an isolated-context fact auditor and delivery gate (`fact-audit/1.1.0`). Before final delivery, it inventories provenance and blind spots, produces a Pre-scan Result flagging Arabic and CJK orphan numbers absent from verified sources, deterministically recomputes derived math, and blocks unverified claims or secondary summaries.
+Planners Fact Check pairs a unified Source Index manager (`source-index/3.0.0`, lineage provenance `source`/`verified_derived`/`unverified_summary` with `2.1.0` read-compat and recursive `verified_analysis` handoffs) with an isolated-context fact auditor and delivery gate (`fact-audit/1.1.0`). Before final delivery, it inventories provenance and blind spots, produces a tamper-verified Pre-scan Result flagging signed Arabic and compound CJK orphan numbers absent from verified sources, deterministically recomputes derived math under bounded rounding rules, and blocks unverified claims, skipped sources, or unverified summaries.

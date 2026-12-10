@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * planners-fact-check 唯一深模块 CLI（source-index/2.1.0 + fact-audit/1.1.0）。
+ * planners-fact-check 唯一深模块 CLI（source-index/3.0.0 + fact-audit/1.1.0，只读兼容 2.1.0 / 2.0.0）。
  *
  * 子命令群：
  *   ledger   init | register | register-batch | blind-spot | import-analysis | stamp | validate
@@ -27,15 +27,15 @@ export const ROOT_HELP = `用法：
   gate      执行 fact-audit/1.1.0 交付硬门禁（强制来源台账合法、预扫绑定、孤儿交待、算式复算与零未解错误）
 `;
 
-export async function runFactCheckCli(argv) {
+export async function runFactCheckCli(argv, options = {}) {
   const [cmd, ...rest] = argv;
   if (!cmd || cmd === '--help' || cmd === '-h' || cmd === 'help') {
     return { code: 0, stdout: ROOT_HELP.trimEnd() };
   }
-  if (cmd === 'ledger') return runLedgerCommand(rest);
-  if (cmd === 'surface') return runSurfaceCommand(rest);
-  if (cmd === 'audit') return runAuditOrGateCommand(rest, { gate: false });
-  if (cmd === 'gate') return runAuditOrGateCommand(rest, { gate: true });
+  if (cmd === 'ledger') return runLedgerCommand(rest, options);
+  if (cmd === 'surface') return runSurfaceCommand(rest, options);
+  if (cmd === 'audit') return runAuditOrGateCommand(rest, { gate: false, ...options });
+  if (cmd === 'gate') return runAuditOrGateCommand(rest, { gate: true, ...options });
   cliFail(`未知命令：${cmd}\n\n${ROOT_HELP.trimEnd()}`);
 }
 

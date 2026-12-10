@@ -2,41 +2,61 @@
  * 预扫枚举与孤儿数字检测核心深模块（surface）。
  *
  * 覆盖：
- * - 排除 provenance=summary / unread / excluded 来源；
+ * - 排除 provenance=unverified_summary（含只读兼容 2.1.0 summary）与 unread / excluded 来源；
  * - 消费 verified_analysis 结构化结果/指标/证据账本并做尺度与 1–2 位舍入等价归一；
  * - 消费 JSONL 规范化语料/表时跳过技术哈希与 ID 字段；
  * - 扫描 Markdown 成品时跳过围栏代码块、行内代码、ATX 标题序号与图片/链接目标路径；
- * - 将中文数字与成数纳入孤儿数字待交待清单。
+ * - 将中文复合数字与成数纳入孤儿数字待交待清单。
  */
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, extname, resolve } from 'node:path';
 import { cliFail, parseStrictArgs, strFlag } from './cli-args.mjs';
 import {
-  canonical,
+  computeSurfaceSha256,
   isMarkdownPath,
   looksBinaryHeader,
-  sha256,
   sha256FileStream,
 } from './json-hash.mjs';
+import { computeProvenanceCeiling, normalizeProvenance } from './source-index-core.mjs';
 
 export const SURFACE_HELP = `用法：
   node fact-check.mjs surface <成品> [--source-index <source-index.json>] [--out <surface.json>] [--text]
 
-从成品中枚举数字、中文成数/数字、引号原话与强度词，生成 surface_sha256，
-并在传入 --source-index 时对照可读合法来源（排除 summary / unread / excluded）检测孤儿数字。
+从成品中枚举数字、中文成数/复合数字、引号原话与强度词，生成 surface_sha256，
+并在传入 --source-index 时对照可读合法来源（排除 unverified_summary / unread / excluded）检测孤儿数字。
 `;
 
-const NUMBER = /\d[\d,]*(?:\.\d+)?/g;
+const NUM_CORE = String.raw`(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?`;
+export const NUMBER_RE = new RegExp(
+  `(?<![A-Za-z0-9_.\\-−%％])[-−]?${NUM_CORE}|${NUM_CORE}`,
+  'g',
+);
 const QUOTED = /[“"「『]([^”"」』\n]{4,})[”"」』]/g;
 const STRONG = /(全部|全都|所有|一定|必然|唯一|首个|最[高低大快多好强]|从不|绝不|普遍|大多数|多数|主流|几乎|统统|无一|人人|100\s*[%％])/g;
 const PLANNED = /(预算|排期|目标|计划|预期|KPI|里程碑|投入|承诺)/;
 const DERIVED = /(增长|提升|下降|降低|占比|达到|翻[倍番]|同比|环比|增幅|降幅|平均|合计|总共)/;
 const LIST_ORDINAL = /^\s*\d+[.、)]\s/;
 const ATX_HEADING_ORDINAL = /^(\s*#{1,6}\s+(?:\d{1,3}(?:\.\d{1,3})+[.、):：]?|\d{1,3}[.、):：]|\(\d{1,3}\)|（\d{1,3}）)\s*)/;
-const CJK_NUM = /(百分之[一二两三四五六七八九十百零点]+|[一二两三四五六七八九十百千万亿几]+(?:点[零一二三四五六七八九]+)?\s*(?:成|分之[一二两三四五六七八九十]+|倍|万|亿))/g;
+const CJK_NUM = new RegExp(
+  '('
+    + '百分之[零一二两三四五六七八九十百]+(?:点[零一二三四五六七八九]+)?'
+    + '|半\\s*(?:成|倍|万|亿)'
+    + '|[一二两三四五六七八九十百千万亿几][零一二两三四五六七八九十百千万亿几]*(?:点[零一二三四五六七八九]+)?\\s*(?:成(?:半|[一二三四五六七八九])?|分之[零一二两三四五六七八九十百千万亿]+|倍半?)'
+    + '|[一二两三四五六七八九十百千][零一二两三四五六七八九十百千]*点[零一二三四五六七八九]+\\s*[亿万]'
+    + '|[一二两三四五六七八九十百千万几][零一二两三四五六七八九十百千万几]*\\s*亿(?:半|零?[一二两三四五六七八九十百千][零一二两三四五六七八九十百千]*万(?:半|零?[一二两三四五六七八九十百千]*[千百十][零一二两三四五六七八九]*|零[一二两三四五六七八九])?|零?[一二两三四五六七八九十百千]*[千百十][零一二两三四五六七八九]*|零[一二两三四五六七八九])?'
+    + '|[一二两三四五六七八九十百千几][零一二两三四五六七八九十百千几]*\\s*万(?:半|零?[一二两三四五六七八九十百千]*[千百十][零一二两三四五六七八九]*|零[一二两三四五六七八九])?'
+    + ')',
+  'g',
+);
 
 const FENCE_OPEN_RE = /^[ \t]*(`{3,}|~{3,})(.*)$/;
 const FENCE_CLOSE_RE = /^[ \t]*(`{3,}|~{3,})[ \t]*$/;
+const YEAR_RE = /^(19|20)\d{2}$/;
+const CJK_DECIMAL_UNIT_RE = /^([零一二两三四五六七八九十百千]+点[零一二三四五六七八九]+)(亿|万|千|百)?$/;
+const CJK_CHENG_RE = /^(.+)成(半|[一二三四五六七八九])?$/;
+const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
+const AUTOLINK_RE = /<https?:\/\/[^>\s]+>/g;
+const KEY_STRIP_RE = /[「」“”"'【】\[\]\s]/g;
 
 const TECHNICAL_KEYS = new Set([
   'sha256', 'hash', 'md5', 'sha1', 'digest', 'checksum',
@@ -56,7 +76,7 @@ function isTechnicalKey(key) {
 
 function classifyWindow(line, index, len, { allowYear = false } = {}) {
   const token = line.slice(index, index + len);
-  if (allowYear && /^(19|20)\d{2}$/.test(token)) return 'quoted';
+  if (allowYear && YEAR_RE.test(token)) return 'quoted';
   const win = line.slice(Math.max(0, index - 24), index + len + 24);
   if (PLANNED.test(win)) return 'planned';
   if (DERIVED.test(win)) return 'derived';
@@ -77,36 +97,58 @@ function detectUnitAfter(line, endIdx) {
 
 const CJK_DIGITS = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
 
-function parseSimpleCjkInt(str) {
-  if (!str) return null;
-  if (str.includes('几')) return null;
+function parseUnderWan(str) {
+  if (!str || str.includes('几')) return null;
   let total = 0;
-  let current = 0;
-  for (const ch of str) {
-    if (ch in CJK_DIGITS) {
+  let current = null;
+  let lastUnit = null;
+  let seenZero = false;
+  for (let i = 0; i < str.length; i += 1) {
+    const ch = str[i];
+    if (ch === '零') {
+      seenZero = true;
+      current = null;
+    } else if (ch in CJK_DIGITS) {
+      if (current !== null) return null;
       current = CJK_DIGITS[ch];
     } else if (ch === '十') {
-      total += (current || 1) * 10;
-      current = 0;
+      total += (current ?? 1) * 10;
+      current = null;
+      lastUnit = 10;
+      seenZero = false;
     } else if (ch === '百') {
-      total += (current || 1) * 100;
-      current = 0;
+      total += (current ?? 1) * 100;
+      current = null;
+      lastUnit = 100;
+      seenZero = false;
     } else if (ch === '千') {
-      total += (current || 1) * 1000;
-      current = 0;
+      total += (current ?? 1) * 1000;
+      current = null;
+      lastUnit = 1000;
+      seenZero = false;
+    } else if (ch === '半' && i === str.length - 1 && lastUnit !== null && current === null) {
+      total += lastUnit / 2;
     } else {
       return null;
     }
   }
-  return total + current;
+  if (current !== null) {
+    if (!seenZero && lastUnit !== null && lastUnit >= 100) {
+      total += current * (lastUnit / 10);
+    } else {
+      total += current;
+    }
+  }
+  return total;
 }
 
 function parseCjkDecimal(str) {
   const parts = str.split('点');
   if (parts.length > 2) return null;
-  const intVal = parseSimpleCjkInt(parts[0]);
+  const intVal = parseUnderWan(parts[0]);
   if (intVal === null) return null;
   if (parts.length === 1) return intVal;
+  if (!parts[1]) return null;
   let frac = '';
   for (const ch of parts[1]) {
     if (!(ch in CJK_DIGITS)) return null;
@@ -115,47 +157,113 @@ function parseCjkDecimal(str) {
   return Number(`${intVal}.${frac}`);
 }
 
+function parseUnderYi(str) {
+  if (!str || str.includes('几')) return null;
+  const cleaned = str.replace(/^零+/, '');
+  if (!cleaned) return 0;
+  const wanParts = cleaned.split('万');
+  if (wanParts.length > 2) return null;
+  if (wanParts.length === 1) return parseUnderWan(cleaned);
+  const [wanHead, wanTail] = wanParts;
+  if (!wanHead) return null;
+  const wanCount = parseUnderWan(wanHead);
+  if (wanCount === null) return null;
+  const base = wanCount * 1e4;
+  if (!wanTail) return base;
+  if (wanTail === '半') return base + 5000;
+  if (wanTail.length === 1 && wanTail in CJK_DIGITS && wanTail !== '零') {
+    return base + CJK_DIGITS[wanTail] * 1000;
+  }
+  const sub = parseUnderWan(wanTail);
+  if (sub === null) return null;
+  return base + sub;
+}
+
+function parseCompoundCjkCardinal(str) {
+  if (!str || str.includes('几')) return null;
+  if (str === '半亿') return 5e7;
+  if (str === '半万') return 5e3;
+  if (str === '半千') return 500;
+  if (str === '半百') return 50;
+
+  if (str.includes('点')) {
+    const m = str.match(CJK_DECIMAL_UNIT_RE);
+    if (!m) return null;
+    const base = parseCjkDecimal(m[1]);
+    if (base === null) return null;
+    const mult = m[2] === '亿' ? 1e8 : m[2] === '万' ? 1e4 : m[2] === '千' ? 1e3 : m[2] === '百' ? 100 : 1;
+    return Number((base * mult).toFixed(6));
+  }
+
+  const yiParts = str.split('亿');
+  if (yiParts.length > 2) return null;
+  if (yiParts.length === 1) return parseUnderYi(str);
+  const [yiHead, yiTail] = yiParts;
+  if (!yiHead) return null;
+  const yiCount = parseUnderYi(yiHead);
+  if (yiCount === null) return null;
+  const base = yiCount * 1e8;
+  if (!yiTail) return base;
+  if (yiTail === '半') return base + 5e7;
+  if (yiTail.length === 1 && yiTail in CJK_DIGITS && yiTail !== '零') {
+    return base + CJK_DIGITS[yiTail] * 1e7;
+  }
+  const sub = parseUnderYi(yiTail);
+  if (sub === null) return null;
+  return base + sub;
+}
+
 export function parseCjkNumberValue(surface) {
   const s = String(surface || '').replace(/\s+/g, '');
+  if (!s || s.includes('几')) return null;
+
   if (s.startsWith('百分之')) {
     const num = parseCjkDecimal(s.slice(3));
     if (num === null) return null;
     return { numVal: num, unit: 'pct', decimals: s.includes('点') ? s.split('点')[1].length : 0 };
   }
-  if (s.endsWith('成')) {
-    const num = parseCjkDecimal(s.slice(0, -1));
+  if (s === '半成') {
+    return { numVal: 5, unit: 'pct', decimals: 0 };
+  }
+  const chengMatch = s.match(CJK_CHENG_RE);
+  if (chengMatch) {
+    const base = parseCjkDecimal(chengMatch[1]);
+    if (base === null) return null;
+    const tail = chengMatch[2] === '半' ? 0.5 : chengMatch[2] ? CJK_DIGITS[chengMatch[2]] / 10 : 0;
+    const numVal = Number(((base + tail) * 10).toFixed(6));
+    return { numVal, unit: 'pct', decimals: 0 };
+  }
+  if (s === '半倍') {
+    return { numVal: 0.5, unit: 'none', decimals: 1 };
+  }
+  if (s.endsWith('倍半')) {
+    const num = parseCjkDecimal(s.slice(0, -2));
     if (num === null) return null;
-    return { numVal: num * 10, unit: 'pct', decimals: 0 };
+    return { numVal: Number((num + 0.5).toFixed(6)), unit: 'none', decimals: 1 };
   }
   if (s.endsWith('倍')) {
     const num = parseCjkDecimal(s.slice(0, -1));
     if (num === null) return null;
     return { numVal: num, unit: 'none', decimals: s.includes('点') ? s.split('点')[1].length : 0 };
   }
-  if (s.endsWith('万')) {
-    const num = parseCjkDecimal(s.slice(0, -1));
-    if (num === null) return null;
-    return { numVal: num, unit: 'wan', decimals: s.includes('点') ? s.split('点')[1].length : 0 };
-  }
-  if (s.endsWith('亿')) {
-    const num = parseCjkDecimal(s.slice(0, -1));
-    if (num === null) return null;
-    return { numVal: num, unit: 'yi', decimals: s.includes('点') ? s.split('点')[1].length : 0 };
-  }
   const fracIdx = s.indexOf('分之');
   if (fracIdx > 0) {
-    const den = parseSimpleCjkInt(s.slice(0, fracIdx));
-    const num = parseSimpleCjkInt(s.slice(fracIdx + 2));
+    const den = parseCompoundCjkCardinal(s.slice(0, fracIdx));
+    const num = parseCompoundCjkCardinal(s.slice(fracIdx + 2));
     if (den && num !== null) {
       return { numVal: num / den, unit: 'none', decimals: 4 };
     }
+  }
+  const cardinal = parseCompoundCjkCardinal(s);
+  if (cardinal !== null) {
+    return { numVal: cardinal, unit: 'none', decimals: 0 };
   }
   return null;
 }
 
 function addTextTokens(text, sourceNumbers, sourceCjkNumbers) {
-  for (const m of text.matchAll(NUMBER)) {
-    const raw = m[0].replace(/,/g, '');
+  for (const m of text.matchAll(NUMBER_RE)) {
+    const raw = m[0].replace(/,/g, '').replace(/^−/, '-');
     sourceNumbers.add(raw);
     const num = Number(raw);
     if (Number.isFinite(num)) sourceNumbers.add(String(num));
@@ -246,8 +354,8 @@ function collectVerifiedAnalysisArtifact(absPath, pools) {
   return true;
 }
 
-function collectSourceNumbers(sourceIndexPath) {
-  const absIdx = resolve(sourceIndexPath);
+function collectSourceNumbers(sourceIndexPath, cwd = process.cwd()) {
+  const absIdx = resolve(cwd, sourceIndexPath);
   if (!existsSync(absIdx)) cliFail(`找不到来源索引：${absIdx}`);
   let srcDoc;
   try {
@@ -267,6 +375,8 @@ function collectSourceNumbers(sourceIndexPath) {
   const pools = { sourceNumbers, sourceCjkNumbers, verifiedNumbers };
   const readableSources = [];
   const skippedSources = [];
+  const warnings = [];
+  const sourcesById = new Map(srcDoc.sources.map((s) => [s.source_id, s]));
 
   for (const s of srcDoc.sources) {
     const status = s.coverage?.status;
@@ -274,13 +384,50 @@ function collectSourceNumbers(sourceIndexPath) {
       skippedSources.push({ source_id: s.source_id, reason: status });
       continue;
     }
-    if (s.provenance === 'summary') {
-      skippedSources.push({ source_id: s.source_id, reason: 'summary_provenance' });
+    const mode = s.audit_layer?.mode || 'source_file';
+    const { value: effProv, deprecated } = normalizeProvenance(s.provenance, {
+      isVerifiedAnalysis: mode === 'verified_analysis',
+    });
+    if (deprecated) {
+      warnings.push({
+        code: 'deprecated_provenance_enum',
+        message: `${s.source_id} 使用了已弃用的 ${srcDoc.contract_version ?? 'legacy'} provenance=${JSON.stringify(s.provenance)}，已按血统语义只读映射为 ${effProv}；请迁移至 source-index/3.0.0`,
+      });
+    }
+    if (effProv === 'unverified_summary') {
+      skippedSources.push({ source_id: s.source_id, reason: 'unverified_summary_provenance' });
       continue;
     }
 
-    const mode = s.audit_layer?.mode || 'source_file';
     if (mode === 'verified_analysis') {
+      // 防御纵深：若上游快照或同台账上游包含 unverified_summary / unread / excluded，亦拒绝纳入合法数字池
+      const upProvs = [];
+      let hasSkippedUp = false;
+      if (Array.isArray(s.audit_layer?.upstream_provenance)) {
+        for (const p of s.audit_layer.upstream_provenance) {
+          const { value: np } = normalizeProvenance(p);
+          if (np) upProvs.push(np);
+        }
+      }
+      if (!s.audit_layer?.upstream_source_index && Array.isArray(s.audit_layer?.derived_from_sources)) {
+        for (const upId of s.audit_layer.derived_from_sources) {
+          const upSrc = sourcesById.get(upId);
+          if (!upSrc) continue;
+          if (upSrc.coverage?.status === 'unread' || upSrc.coverage?.status === 'excluded') {
+            hasSkippedUp = true;
+            break;
+          }
+          const { value: np } = normalizeProvenance(upSrc.provenance, {
+            isVerifiedAnalysis: upSrc.audit_layer?.mode === 'verified_analysis',
+          });
+          if (np) upProvs.push(np);
+        }
+      }
+      if (hasSkippedUp || (upProvs.length > 0 && computeProvenanceCeiling(upProvs) === 'unverified_summary')) {
+        skippedSources.push({ source_id: s.source_id, reason: 'unverified_summary_provenance' });
+        continue;
+      }
+
       const artifacts = Array.isArray(s.audit_layer?.analysis_artifacts) ? s.audit_layer.analysis_artifacts : [];
       let loadedAny = false;
       for (const art of artifacts) {
@@ -333,6 +480,7 @@ function collectSourceNumbers(sourceIndexPath) {
       index_sha256: srcDoc.index_sha256 ?? null,
       readable_sources: readableSources,
       skipped_sources: skippedSources,
+      ...(warnings.length > 0 ? { warnings } : {}),
     },
   };
 }
@@ -380,7 +528,7 @@ function matchesVerifiedPool(numVal, unit, decimals, verifiedNumbers) {
 
 function isCandidateMatchedInSources(cand, collected) {
   if (cand.matched.includes('number')) {
-    const raw = cand.surface.replace(/,/g, '');
+    const raw = cand.surface.replace(/,/g, '').replace(/^−/, '-');
     if (collected.sourceNumbers.has(raw)) return true;
     const numVal = Number(raw);
     if (Number.isFinite(numVal)) {
@@ -416,7 +564,8 @@ function maskRange(chars, start, end) {
 }
 
 function maskMarkdownNoise(line) {
-  const chars = [...line];
+  // Strictly operate on UTF-16 code units so regex match.index and indexOf offsets never drift on Emoji surrogate pairs
+  const chars = line.split('');
 
   // 1. 行内代码（支持多反引号）
   let i = 0;
@@ -451,7 +600,7 @@ function maskMarkdownNoise(line) {
   }
 
   // 2. HTML 注释 <!-- ... -->
-  for (const m of line.matchAll(/<!--[\s\S]*?-->/g)) {
+  for (const m of line.matchAll(HTML_COMMENT_RE)) {
     maskRange(chars, m.index, m.index + m[0].length);
   }
 
@@ -490,7 +639,7 @@ function maskMarkdownNoise(line) {
   }
 
   // 4. 尖括号自动链接 <https://...>
-  for (const m of chars.join('').matchAll(/<https?:\/\/[^>\s]+>/g)) {
+  for (const m of chars.join('').matchAll(AUTOLINK_RE)) {
     maskRange(chars, m.index, m.index + m[0].length);
   }
 
@@ -513,7 +662,8 @@ function frontmatterEndLine(lines) {
   return -1;
 }
 
-export async function runSurfaceCommand(argv) {
+export async function runSurfaceCommand(argv, options = {}) {
+  const cwd = options.cwd ? resolve(options.cwd) : process.cwd();
   const parsed = parseStrictArgs(argv, {
     booleans: ['--text'],
     values: ['--out', '--source-index'],
@@ -522,7 +672,7 @@ export async function runSurfaceCommand(argv) {
   const file = parsed.positionals[0];
   if (!file) cliFail('用法：node fact-check.mjs surface <成品> [--source-index <source-index.json>] [--out <surface.json>] [--text]');
 
-  const abs = resolve(file);
+  const abs = resolve(cwd, file);
   if (!existsSync(abs) || !statSync(abs).isFile()) {
     cliFail(`找不到成品：${abs}`);
   }
@@ -563,7 +713,7 @@ export async function runSurfaceCommand(argv) {
 
     const seen = new Set();
     const push = (surface, matched, classHint, unit = 'none') => {
-      const key = `${lineNo}|${surface.replace(/[「」“”"'【】\[\]\s]/g, '')}`;
+      const key = `${lineNo}|${surface.replace(KEY_STRIP_RE, '')}`;
       if (seen.has(key)) return;
       seen.add(key);
       seq += 1;
@@ -580,7 +730,7 @@ export async function runSurfaceCommand(argv) {
 
     const ordinal = scanLine.match(LIST_ORDINAL);
     const ordinalEnd = ordinal ? ordinal[0].length : -1;
-    for (const m of scanLine.matchAll(NUMBER)) {
+    for (const m of scanLine.matchAll(NUMBER_RE)) {
       if (ordinalEnd >= 0 && m.index < ordinalEnd) continue;
       const unit = detectUnitAfter(scanLine, m.index + m[0].length);
       push(m[0], 'number', classifyWindow(scanLine, m.index, m[0].length, { allowYear: true }), unit);
@@ -595,7 +745,7 @@ export async function runSurfaceCommand(argv) {
   let unmatchedInSources;
   let sourceIndexMeta;
   if (sourceIndexPath) {
-    const collected = collectSourceNumbers(sourceIndexPath);
+    const collected = collectSourceNumbers(sourceIndexPath, cwd);
     sourceIndexMeta = collected.meta;
     unmatchedInSources = rawCandidates
       .filter((c) => (c.matched.includes('number') || c.matched.includes('cjk-number')) && !isCandidateMatchedInSources(c, collected))
@@ -622,7 +772,7 @@ export async function runSurfaceCommand(argv) {
     candidates,
     ...(unmatchedInSources !== undefined ? { unmatched_in_sources: unmatchedInSources } : {}),
   };
-  const surfaceSha = sha256(canonical({ ...baseReport, surface_sha256: null }));
+  const surfaceSha = computeSurfaceSha256(baseReport);
   const report = { ...baseReport, surface_sha256: surfaceSha };
 
   const linesOut = [];
@@ -643,8 +793,9 @@ export async function runSurfaceCommand(argv) {
     }
   }
   if (outPath) {
-    writeFileSync(resolve(outPath), JSON.stringify(report, null, 2) + '\n', 'utf8');
-    if (text) linesOut.push(`已写入 ${resolve(outPath)}`);
+    const absOut = resolve(cwd, outPath);
+    writeFileSync(absOut, JSON.stringify(report, null, 2) + '\n', 'utf8');
+    if (text) linesOut.push(`已写入 ${absOut}`);
   }
 
   return { code: 0, stdout: text ? linesOut.join('\n') : JSON.stringify(report, null, 2) };

@@ -13,8 +13,8 @@ description: 管理来源台账（Source Index）并执行独立上下文事实�
 
 - **目标（Objective）**：用权威`来源台账（Source Index）`锁定材料可信等级、阅读边界与`可继承的分析结果（verified_analysis）`承接关系，并在`独立核查上下文（Independent Audit Context）`下拦截事实漂移、`孤儿数字（Orphan Number）`、算式失真与来源越界。
 - **可观察判据（Key Results）**：
-  - `来源台账（Source Index）`明确区分文件级`来源标识（source_id）`、四级`来源等级（Provenance）`、`已读范围（read_scope）`与`未读缺口（gap_scope）`，经确定性校验并完成指纹盖章。
-  - `可继承的分析结果（verified_analysis）`显式衔接上游原始来源，可信等级上限不越界且全部上游`未读盲区（Blind Spot）`完整保留。
+  - `来源台账（Source Index）`（`source-index/3.0.0`，只读兼容 `2.1.0`）明确区分文件级`来源标识（source_id）`、血统式三值`来源等级（Provenance）`（`source` / `verified_derived` / `unverified_summary`）、`已读范围（read_scope）`与`未读缺口（gap_scope）`，经确定性校验并完成指纹盖章。
+  - `可继承的分析结果（verified_analysis）`显式衔接上游可读来源，按最差兜底守住血统上限（混入 `unverified_summary` 绝不洗白，严禁包含 `unread`/`excluded`）且跨多层递归保留全部上游`未读盲区（Blind Spot）`。
   - `事实核查报告（Fact Audit）`由不携带作者推理或预期答案的独立核查上下文产出：检出真实事实错误时如实退回作者返修，定稿放行前全部孤儿数字、衍生算式、整段语义口径与未读盲区均闭合过审。
 
 ## 工具（Tools）

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "source-index/2.1.0",
+  "$id": "source-index/3.0.0",
   "title": "Common Source Index",
   "type": "object",
   "additionalProperties": false,
@@ -13,9 +13,10 @@
     "contract_version": {
       "enum": [
         "source-index/2.0.0",
-        "source-index/2.1.0"
+        "source-index/2.1.0",
+        "source-index/3.0.0"
       ],
-      "description": "2.0.0 为历史旧版（仅只读兼容并给 legacy 警告）；2.1.0 要求非 unread/excluded 来源登记 provenance 并区分 read_scope 与 gap_scope。新台账一律写 source-index/2.1.0。"
+      "description": "3.0.0 为当前唯一写入版本（血统式三值 provenance：source / verified_derived / unverified_summary）；2.1.0 与 2.0.0 仅作只读兼容并输出弃用告警。"
     },
     "source_root": {
       "type": "string",
@@ -152,12 +153,15 @@
           },
           "provenance": {
             "enum": [
+              "source",
+              "verified_derived",
+              "unverified_summary",
               "primary",
               "secondary",
               "press",
               "summary"
             ],
-            "description": "来源等级（四级受控枚举）：primary=一手原始材料、secondary=二手分析、press=媒体通稿、summary=二次摘要（仅作检索线索、严禁作为结论证据）。契约 2.1.0 起非 unread/excluded 来源必填。"
+            "description": "血统式来源等级（3.0.0 仅允许 source / verified_derived / unverified_summary）：source=原始输入资料、verified_derived=经分析箱门禁核验且挂链回原始输入的加工产物（仅配对 audit_layer.mode=verified_analysis）、unverified_summary=无原件摘要（仅作线索、严禁作结论证据）。primary/secondary/press/summary 仅为 2.1.0 只读兼容枚举，3.0.0 校验期一律拒收。"
           },
           "evidence_role": {
             "type": "string",
@@ -310,13 +314,16 @@
                 ],
                 "items": {
                   "enum": [
+                    "source",
+                    "verified_derived",
+                    "unverified_summary",
                     "primary",
                     "secondary",
                     "press",
                     "summary"
                   ]
                 },
-                "description": "可选：上游原始来源等级快照，用于校验 provenance 上限不可洗白"
+                "description": "可选：上游原始来源等级快照，用于按最差兜底校核 provenance 上限不可洗白（3.0.0 仅允许新三值枚举；2.1.0 旧枚举仅只读兼容）"
               },
               "upstream_blind_spots": {
                 "type": [

@@ -82,7 +82,7 @@
       "required": [
         "path"
       ],
-      "description": "这次核查依据的来源索引（source-index/2.1.0，兼容 2.0.0）",
+      "description": "这次核查依据的来源索引（source-index/3.0.0，只读兼容 2.1.0 / 2.0.0）",
       "properties": {
         "path": {
           "type": "string",
@@ -288,7 +288,11 @@
               "null"
             ],
             "additionalProperties": false,
-            "description": "class=derived 时把算式摊开：op/formula/分子/分母/values/reported/recomputed/tolerance/agrees",
+            "required": [
+              "reported",
+              "recomputed"
+            ],
+            "description": "class=derived 时把算式摊开：op/formula/分子/分母/values/reported/recomputed/agrees（严禁自定义 tolerance，容差由脚本按显示精度与相对误差上限自动判定）",
             "properties": {
               "op": {
                 "enum": [
@@ -336,23 +340,14 @@
               "reported": {
                 "type": [
                   "string",
-                  "number",
-                  "null"
+                  "number"
                 ]
               },
               "recomputed": {
                 "type": [
                   "string",
-                  "number",
-                  "null"
+                  "number"
                 ]
-              },
-              "tolerance": {
-                "type": [
-                  "number",
-                  "null"
-                ],
-                "minimum": 0
               },
               "agrees": {
                 "type": [

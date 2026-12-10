@@ -138,7 +138,10 @@ export function evalSafeFormula(expr) {
   return result;
 }
 
-function valuesMatch(computed, targetRaw, { isPctScale, exactOp, tolerance }) {
+const EXACT_TOL = 1e-9;
+const MAX_RELATIVE_ERR = 0.05;
+
+function valuesMatch(computed, targetRaw, { isPctScale, exactOp }) {
   const parsed = parseScalar(targetRaw);
   const targetNum = isPctScale ? parsed.rawNum : parsed.decimalValue;
   const targetDecimals = isPctScale
@@ -146,11 +149,12 @@ function valuesMatch(computed, targetRaw, { isPctScale, exactOp, tolerance }) {
     : parsed.isPercent
       ? parsed.decimals + 2
       : parsed.decimals;
-  const tol = typeof tolerance === 'number'
-    ? tolerance
-    : exactOp
-      ? 1e-9
-      : Math.max(1e-6, 0.5 * (10 ** (-targetDecimals)) + 1e-12);
+  const tol = exactOp
+    ? EXACT_TOL
+    : Math.min(
+      0.5 * (10 ** (-targetDecimals)) + 1e-12,
+      Math.max(EXACT_TOL, Math.abs(computed) * MAX_RELATIVE_ERR),
+    );
   return {
     matches: Math.abs(computed - targetNum) <= tol,
     computed,
@@ -208,6 +212,19 @@ export function verifyDerivedCheck(suspect, where, { strictCheckRequired, err, w
     return;
   }
 
+  if (Object.prototype.hasOwnProperty.call(c, 'tolerance') && c.tolerance !== undefined) {
+    err('derived_tolerance_forbidden', `${where} 不允许在 check 中自定义 tolerance（容差由脚本按末位显示精度与相对误差上限自动判定）`);
+  }
+
+  const hasReported = c.reported !== undefined && c.reported !== null && !(typeof c.reported === 'string' && isBlank(c.reported));
+  const hasRecomputed = c.recomputed !== undefined && c.recomputed !== null && !(typeof c.recomputed === 'string' && isBlank(c.recomputed));
+  if (!hasReported) {
+    err('derived_reported_required', `${where} derived 的 check 必须提供可解析的 reported`);
+  }
+  if (!hasRecomputed) {
+    err('derived_recomputed_required', `${where} derived 的 check 必须提供可解析的 recomputed`);
+  }
+
   let computed = null;
   try {
     computed = computeStructured(c);
@@ -221,39 +238,44 @@ export function verifyDerivedCheck(suspect, where, { strictCheckRequired, err, w
     return;
   }
 
-  const tolOpt = typeof c.tolerance === 'number' ? c.tolerance : undefined;
-  if (computed && c.recomputed !== undefined && c.recomputed !== null) {
+  if (hasRecomputed) {
     try {
-      const cmp = valuesMatch(computed.value, c.recomputed, {
-        isPctScale: computed.isPctScale,
-        exactOp: computed.exactOp,
-        tolerance: tolOpt,
-      });
-      if (!cmp.matches) {
-        err(
-          'derived_recompute_mismatch',
-          `${where} 脚本复算结果为 ${computed.value}，与声称的 recomputed=${JSON.stringify(c.recomputed)} 不一致`,
-        );
+      if (computed) {
+        const cmp = valuesMatch(computed.value, c.recomputed, {
+          isPctScale: computed.isPctScale,
+          exactOp: computed.exactOp,
+        });
+        if (!cmp.matches) {
+          err(
+            'derived_recompute_mismatch',
+            `${where} 脚本复算结果为 ${computed.value}，与声称的 recomputed=${JSON.stringify(c.recomputed)} 不一致`,
+          );
+        }
+      } else {
+        parseScalar(c.recomputed);
       }
     } catch (e) {
       err('derived_formula_invalid', `${where} check.recomputed 不可解析：${e.message}`);
     }
   }
 
-  if (computed && c.reported !== undefined && c.reported !== null) {
+  if (hasReported) {
     try {
-      const cmp = valuesMatch(computed.value, c.reported, {
-        isPctScale: computed.isPctScale,
-        exactOp: computed.exactOp,
-        tolerance: tolOpt,
-      });
-      if (!cmp.matches && (c.agrees === true || suspect.verdict === 'correct')) {
-        err(
-          'derived_mismatch',
-          `${where} 成品报告值 ${JSON.stringify(c.reported)} 与脚本复算结果 ${computed.value} 不一致，不能判为 agrees/correct`,
-        );
-      } else if (cmp.matches && c.agrees === false) {
-        err('derived_mismatch', `${where} 成品报告值与复算一致，但 check.agrees=false 自相矛盾`);
+      if (computed) {
+        const cmp = valuesMatch(computed.value, c.reported, {
+          isPctScale: computed.isPctScale,
+          exactOp: computed.exactOp,
+        });
+        if (!cmp.matches && (c.agrees === true || suspect.verdict === 'correct')) {
+          err(
+            'derived_mismatch',
+            `${where} 成品报告值 ${JSON.stringify(c.reported)} 与脚本复算结果 ${computed.value} 不一致，不能判为 agrees/correct`,
+          );
+        } else if (cmp.matches && c.agrees === false) {
+          err('derived_mismatch', `${where} 成品报告值与复算一致，但 check.agrees=false 自相矛盾`);
+        }
+      } else {
+        parseScalar(c.reported);
       }
     } catch (e) {
       err('derived_formula_invalid', `${where} check.reported 不可解析：${e.message}`);

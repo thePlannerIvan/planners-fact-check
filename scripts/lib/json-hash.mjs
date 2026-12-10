@@ -75,6 +75,7 @@ export function looksBinaryHeader(filePath, maxBytes = 8192) {
 
 export const isBlank = (v) => typeof v !== 'string' || v.trim() === '';
 export const computeIndexSha256 = (doc) => sha256(canonical({ ...doc, index_sha256: null }));
+export const computeSurfaceSha256 = (doc) => sha256(canonical({ ...doc, surface_sha256: null }));
 
 export function isMarkdownPath(filePath) {
   const ext = extname(String(filePath || '')).toLowerCase();

@@ -1,5 +1,6 @@
 /**
- * 来源台账（source-index/2.1.0）核心深模块：校验、写入、批量原子登记与 verified_analysis 分析层导入。
+ * 来源台账（source-index/3.0.0，只读兼容 2.1.0 / 2.0.0）核心深模块：
+ * 校验、写入、批量原子登记与 verified_analysis 分析层血统继承。
  */
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
@@ -7,14 +8,25 @@ import { fileURLToPath } from 'node:url';
 import { atomicWriteFile, withFileLock } from './atomic-io.mjs';
 import { CliExit, cliFail, parseJsonFlag, parseStrictArgs, strFlag } from './cli-args.mjs';
 import { computeIndexSha256, isBlank, sha256FileStream } from './json-hash.mjs';
-import { validateSchema } from './schema-validate.mjs';
+import { loadSchemaCached, validateSchema } from './schema-validate.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const SOURCE_INDEX_SCHEMA_PATH = resolve(HERE, '..', '..', 'contracts', 'source-index.schema.json');
 
+export const CURRENT_CONTRACT_VERSION = 'source-index/3.0.0';
 export const VALID_KINDS = new Set(['document', 'workbook', 'corpus', 'image', 'media', 'other']);
-export const VALID_PROVENANCES = new Set(['primary', 'secondary', 'press', 'summary']);
-export const PROVENANCE_RANK = { primary: 4, secondary: 3, press: 2, summary: 1 };
+export const VALID_PROVENANCES = new Set(['source', 'verified_derived', 'unverified_summary']);
+export const LEGACY_PROVENANCE_MAP = Object.freeze({
+  primary: 'source',
+  secondary: 'source',
+  press: 'source',
+  summary: 'unverified_summary',
+});
+export const PROVENANCE_RANK = Object.freeze({
+  source: 3,
+  verified_derived: 2,
+  unverified_summary: 1,
+});
 export const VALID_MODES = new Set([
   'source_file',
   'audit_companion',
@@ -34,17 +46,34 @@ export function isSkippedCoverage(status) {
   return status === 'unread' || status === 'excluded';
 }
 
-export function computeProvenanceCeiling(provenances) {
-  let best = null;
-  let bestRank = 0;
-  for (const p of provenances) {
-    const rank = PROVENANCE_RANK[p] || 0;
-    if (rank > bestRank) {
-      bestRank = rank;
-      best = p;
+export function normalizeProvenance(prov, { isVerifiedAnalysis = false } = {}) {
+  if (typeof prov !== 'string') return { value: null, deprecated: false };
+  if (VALID_PROVENANCES.has(prov)) return { value: prov, deprecated: false };
+  if (Object.prototype.hasOwnProperty.call(LEGACY_PROVENANCE_MAP, prov)) {
+    const mapped = LEGACY_PROVENANCE_MAP[prov];
+    if (isVerifiedAnalysis && mapped === 'source') {
+      return { value: 'verified_derived', deprecated: true };
     }
+    return { value: mapped, deprecated: true };
   }
-  return best;
+  return { value: null, deprecated: false };
+}
+
+/**
+ * 血统式最差兜底上限（weakest-link）：
+ * - 任一上游为 unverified_summary（含旧枚举 summary）→ 一律降级为 unverified_summary（绝不混源洗白）；
+ * - 全部上游为合法 source / verified_derived → 派生分析最高可签发 verified_derived（永不冒充原始 source）；
+ * - 空列表或含非法值 → null。
+ */
+export function computeProvenanceCeiling(provenances) {
+  let hasValid = false;
+  for (const raw of provenances || []) {
+    const { value } = normalizeProvenance(raw);
+    if (!value) return null;
+    hasValid = true;
+    if (value === 'unverified_summary') return 'unverified_summary';
+  }
+  return hasValid ? 'verified_derived' : null;
 }
 
 function toPosixRelative(fromDir, toAbs) {
@@ -78,11 +107,11 @@ export const LEDGER_HELP = `用法：
   node fact-check.mjs ledger <子命令> --help
 
 子命令：
-  init             初始化 source-index/2.1.0 骨架
+  init             初始化 source-index/3.0.0 骨架
   register         登记或更新单个来源条目
   register-batch   通过 JSON 数组批量原子登记来源条目（--batch-file 或 stdin）
   blind-spot       记录或更新研究盲区（blind_spots[].gap_scope）
-  import-analysis  导入分析箱产出的 verified_analysis 清单（自动继承 provenance 上限与全部盲区）
+  import-analysis  导入分析箱产出的 verified_analysis 清单（按最差兜底继承 provenance 上限并递归继承全部盲区）
   stamp            校验台账并写入规范化 index_sha256
   validate         校验台账契约与文件指纹（可选 --strict-files / --stamp / --text）
 `;
@@ -90,9 +119,9 @@ export const LEDGER_HELP = `用法：
 export const LEDGER_SUBCOMMAND_HELP = {
   init: `用法：node fact-check.mjs ledger init <source-index.json> --source-root <dir>
 
-初始化空白 source-index/2.1.0 台账并绑定相对 source_root。
+初始化空白 source-index/3.0.0 台账并绑定相对 source_root。
 `,
-  register: `用法：node fact-check.mjs ledger register <source-index.json> --id <source_id> --path <rel> --kind <kind> --role <str> --provenance <primary|secondary|press|summary> [选项]
+  register: `用法：node fact-check.mjs ledger register <source-index.json> --id <source_id> --path <rel> --kind <kind> --role <str> --provenance <source|verified_derived|unverified_summary> [选项]
 
 选项：
   --coverage <full|partial|sampled|excluded|unread>
@@ -139,7 +168,7 @@ export const LEDGER_SUBCOMMAND_HELP = {
 `,
   validate: `用法：node fact-check.mjs ledger validate <source-index.json> [--text] [--strict-files] [--stamp]
 
-校验 source-index/2.1.0 结构、来源等级、盲区配齐、verified_analysis 继承与文件指纹。
+校验 source-index/3.0.0（及只读兼容 2.1.0 / 2.0.0）结构、血统来源等级、盲区配齐、verified_analysis 递归继承与文件指纹。
 `,
 };
 
@@ -170,7 +199,177 @@ async function checkOrigin(root, source, where, strictFiles, err, warn) {
   }
 }
 
-async function checkVerifiedAnalysisLayer(doc, indexDir, source, where, sourcesById, { strictFiles, depth }, err, warn) {
+function blindSpotBodyKey(bs) {
+  return JSON.stringify([bs.gap_scope ?? bs.scope ?? '', bs.reason ?? '', bs.impact ?? '']);
+}
+
+function addUniqueBlindSpot(targetList, seenKeys, bs) {
+  const scope = bs.gap_scope ?? bs.scope;
+  const key = JSON.stringify([bs.source_id ?? null, scope ?? '', bs.reason ?? '', bs.impact ?? '']);
+  if (seenKeys.has(key)) return;
+  seenKeys.add(key);
+  targetList.push({
+    source_id: bs.source_id ?? null,
+    gap_scope: scope,
+    reason: bs.reason,
+    impact: bs.impact,
+  });
+}
+
+async function collectLineageRecursive({
+  startDoc,
+  startDir,
+  startLedgerKey,
+  startSourceIds,
+  originWhere,
+  strictFiles,
+  depth,
+  ancestors,
+  activeNodes,
+  visitedNodes,
+  upstreamProvs,
+  requiredBlindSpots,
+  seenBlindSpotKeys,
+  transitiveUpstreamIds,
+  validateUpstreams,
+  err,
+}) {
+  const MAX_DEPTH = 16;
+
+  async function walk(targetDoc, targetDir, targetLedgerKey, sourceIds, curDepth) {
+    if (curDepth > MAX_DEPTH) {
+      err('verified_analysis_cycle', `${originWhere} upstream_source_index 嵌套过深或存在环`);
+      return;
+    }
+    const targetById = new Map((targetDoc.sources || []).map((s) => [s.source_id, s]));
+    const requestedSet = new Set(sourceIds);
+
+    for (const bs of targetDoc.blind_spots || []) {
+      if (!bs.source_id || requestedSet.has(bs.source_id)) {
+        addUniqueBlindSpot(requiredBlindSpots, seenBlindSpotKeys, bs);
+      }
+    }
+
+    for (const upId of sourceIds) {
+      transitiveUpstreamIds.add(upId);
+      const nodeKey = `${targetLedgerKey}#${upId}`;
+      if (activeNodes.has(nodeKey)) {
+        err('verified_analysis_cycle', `${originWhere} derived_from_sources 存在循环依赖：${upId}`);
+        continue;
+      }
+      if (visitedNodes.has(nodeKey)) continue;
+
+      const upSrc = targetById.get(upId);
+      if (!upSrc) {
+        err('verified_analysis_unknown_source', `${originWhere} derived_from_sources 指向不存在的上游来源：${upId}`);
+        continue;
+      }
+      if (isSkippedCoverage(upSrc.coverage?.status)) {
+        err(
+          'verified_analysis_skipped_upstream',
+          `${originWhere} derived_from_sources 包含未读/已排除来源（${upId}, status=${upSrc.coverage.status}），严禁将 unread/excluded 作为 verified_analysis 有效上游输入`,
+        );
+        continue;
+      }
+      const { value: normUpProv } = normalizeProvenance(upSrc.provenance, {
+        isVerifiedAnalysis: upSrc.audit_layer?.mode === 'verified_analysis',
+      });
+      if (normUpProv) {
+        upstreamProvs.push(normUpProv);
+      }
+
+      if (upSrc.audit_layer?.mode === 'verified_analysis') {
+        if (Array.isArray(upSrc.audit_layer.upstream_blind_spots)) {
+          for (const bs of upSrc.audit_layer.upstream_blind_spots) {
+            addUniqueBlindSpot(requiredBlindSpots, seenBlindSpotKeys, bs);
+            if (bs.source_id) transitiveUpstreamIds.add(bs.source_id);
+          }
+        }
+        if (Array.isArray(upSrc.audit_layer.upstream_provenance)) {
+          for (const p of upSrc.audit_layer.upstream_provenance) {
+            const { value: np } = normalizeProvenance(p);
+            if (np) upstreamProvs.push(np);
+          }
+        }
+
+        const nextRef = normalizeUpstreamIndexRef(upSrc.audit_layer.upstream_source_index);
+        const nextSources = Array.isArray(upSrc.audit_layer.derived_from_sources)
+          ? upSrc.audit_layer.derived_from_sources
+          : [];
+        activeNodes.add(nodeKey);
+        try {
+          if (nextRef) {
+            const absNext = resolve(targetDir, nextRef.path);
+            if (!existsSync(absNext) || !statSync(absNext).isFile()) {
+              err('verified_analysis_upstream_index_missing', `${originWhere} 上游来源台账不存在：${nextRef.path}`);
+            } else if (ancestors.has(absNext)) {
+              err('verified_analysis_cycle', `${originWhere} upstream_source_index 存在循环引用：${nextRef.path}`);
+            } else {
+              let nextDoc = null;
+              try {
+                nextDoc = JSON.parse(readFileSync(absNext, 'utf8'));
+              } catch (e) {
+                err('verified_analysis_upstream_index_invalid', `${originWhere} 上游来源台账不是合法 JSON：${e.message}`);
+              }
+              if (nextDoc) {
+                if (nextRef.index_sha256) {
+                  if (nextDoc.index_sha256 !== nextRef.index_sha256 || computeIndexSha256(nextDoc) !== nextRef.index_sha256) {
+                    err('verified_analysis_upstream_index_changed', `${originWhere} 上游来源台账 index_sha256 已变化或被篡改：${nextRef.path}`);
+                  }
+                }
+                if (validateUpstreams) {
+                  const nextAncestors = new Set(ancestors);
+                  nextAncestors.add(absNext);
+                  const nextVal = await validateSourceIndexDoc(nextDoc, dirname(absNext), {
+                    strictFiles,
+                    stamp: false,
+                    _depth: curDepth + 1,
+                    _absPath: absNext,
+                    _ancestors: nextAncestors,
+                  });
+                  if (!nextVal.valid) {
+                    err(
+                      'verified_analysis_upstream_index_invalid',
+                      `${originWhere} 上游来源台账校验未通过：${nextVal.errors.map((e) => e.code).join(', ')}`,
+                    );
+                  }
+                }
+                const nextAncestors = new Set(ancestors);
+                nextAncestors.add(absNext);
+                const savedAncestors = ancestors;
+                ancestors = nextAncestors;
+                try {
+                  await walk(nextDoc, dirname(absNext), absNext, nextSources, curDepth + 1);
+                } finally {
+                  ancestors = savedAncestors;
+                }
+              }
+            }
+          } else if (nextSources.length > 0) {
+            await walk(targetDoc, targetDir, targetLedgerKey, nextSources, curDepth + 1);
+          }
+        } finally {
+          activeNodes.delete(nodeKey);
+        }
+      }
+
+      visitedNodes.add(nodeKey);
+    }
+  }
+
+  await walk(startDoc, startDir, startLedgerKey, startSourceIds, depth);
+}
+
+async function checkVerifiedAnalysisLayer(
+  doc,
+  indexDir,
+  source,
+  where,
+  sourcesById,
+  { strictFiles, depth, absPath, ancestors, upstreamSourceIds, checkBlindSpots = true },
+  err,
+  warn,
+) {
   const al = source.audit_layer;
   if (!isBlank(al.path)) {
     const p = resolve(indexDir, al.path);
@@ -205,26 +404,34 @@ async function checkVerifiedAnalysisLayer(doc, indexDir, source, where, sourcesB
     return;
   }
 
-  if (al.derived_from_sources.includes(source.source_id)) {
+  const currentLedgerKey = absPath ? resolve(absPath) : resolve(indexDir, '__current__');
+  const upRef = normalizeUpstreamIndexRef(al.upstream_source_index);
+  if (!upRef && al.derived_from_sources.includes(source.source_id)) {
     err('verified_analysis_cycle', `${where} derived_from_sources 不能引用自身：${source.source_id}`);
     return;
   }
 
   const upstreamProvs = [];
   const requiredBlindSpots = [];
+  const seenBlindSpotKeys = new Set();
+  const transitiveUpstreamIds = new Set();
+  const activeNodes = new Set([`${currentLedgerKey}#${source.source_id}`]);
+  const visitedNodes = new Set();
+  const baseAncestors = new Set(ancestors || []);
+  if (absPath) baseAncestors.add(resolve(absPath));
 
-  const upRef = normalizeUpstreamIndexRef(al.upstream_source_index);
   if (upRef) {
     const absUp = resolve(indexDir, upRef.path);
     if (!existsSync(absUp) || !statSync(absUp).isFile()) {
       err('verified_analysis_upstream_index_missing', `${where} 上游来源台账不存在：${upRef.path}`);
+    } else if (baseAncestors.has(absUp)) {
+      err('verified_analysis_cycle', `${where} upstream_source_index 存在循环引用：${upRef.path}`);
     } else {
-      let upDoc;
+      let upDoc = null;
       try {
         upDoc = JSON.parse(readFileSync(absUp, 'utf8'));
       } catch (e) {
         err('verified_analysis_upstream_index_invalid', `${where} 上游来源台账不是合法 JSON：${e.message}`);
-        upDoc = null;
       }
       if (upDoc) {
         if (upRef.index_sha256) {
@@ -232,10 +439,18 @@ async function checkVerifiedAnalysisLayer(doc, indexDir, source, where, sourcesB
             err('verified_analysis_upstream_index_changed', `${where} 上游来源台账 index_sha256 已变化或被篡改：${upRef.path}`);
           }
         }
-        if (depth >= 4) {
+        const nextAncestors = new Set(baseAncestors);
+        nextAncestors.add(absUp);
+        if (depth >= 16) {
           err('verified_analysis_cycle', `${where} upstream_source_index 嵌套过深或存在环`);
         } else {
-          const upVal = await validateSourceIndexDoc(upDoc, dirname(absUp), { strictFiles, stamp: false, _depth: depth + 1 });
+          const upVal = await validateSourceIndexDoc(upDoc, dirname(absUp), {
+            strictFiles,
+            stamp: false,
+            _depth: depth + 1,
+            _absPath: absUp,
+            _ancestors: nextAncestors,
+          });
           if (!upVal.valid) {
             err(
               'verified_analysis_upstream_index_invalid',
@@ -243,98 +458,113 @@ async function checkVerifiedAnalysisLayer(doc, indexDir, source, where, sourcesB
             );
           }
         }
-        const upById = new Map((upDoc.sources || []).map((s) => [s.source_id, s]));
-        const derivedSet = new Set(al.derived_from_sources);
-        for (const upId of al.derived_from_sources) {
-          const upSrc = upById.get(upId);
-          if (!upSrc) {
-            err('verified_analysis_unknown_source', `${where} derived_from_sources 在上游台账中不存在：${upId}`);
-            continue;
-          }
-          if (!isSkippedCoverage(upSrc.coverage?.status) && upSrc.provenance) {
-            upstreamProvs.push(upSrc.provenance);
-          }
-        }
-        for (const bs of upDoc.blind_spots || []) {
-          if (!bs.source_id || derivedSet.has(bs.source_id)) {
-            requiredBlindSpots.push(bs);
-          }
-        }
+        await collectLineageRecursive({
+          startDoc: upDoc,
+          startDir: dirname(absUp),
+          startLedgerKey: absUp,
+          startSourceIds: al.derived_from_sources,
+          originWhere: where,
+          strictFiles,
+          depth: depth + 1,
+          ancestors: nextAncestors,
+          activeNodes,
+          visitedNodes,
+          upstreamProvs,
+          requiredBlindSpots,
+          seenBlindSpotKeys,
+          transitiveUpstreamIds,
+          validateUpstreams: false,
+          err,
+        });
       }
     }
   } else {
-    // 同台账内引用上游来源
-    const visiting = new Set([source.source_id]);
-    const collectSameLedger = (ids) => {
-      for (const upId of ids) {
-        if (visiting.has(upId)) {
-          err('verified_analysis_cycle', `${where} derived_from_sources 存在循环依赖：${upId}`);
-          continue;
-        }
-        const upSrc = sourcesById.get(upId);
-        if (!upSrc) {
-          err('verified_analysis_unknown_source', `${where} derived_from_sources 指向不存在的来源：${upId}`);
-          continue;
-        }
-        if (!isSkippedCoverage(upSrc.coverage?.status) && upSrc.provenance) {
-          upstreamProvs.push(upSrc.provenance);
-        }
-        if (
-          upSrc.audit_layer?.mode === 'verified_analysis'
-          && !upSrc.audit_layer.upstream_source_index
-          && Array.isArray(upSrc.audit_layer.derived_from_sources)
-        ) {
-          visiting.add(upId);
-          collectSameLedger(upSrc.audit_layer.derived_from_sources);
-          visiting.delete(upId);
-        }
-      }
-    };
-    collectSameLedger(al.derived_from_sources);
+    await collectLineageRecursive({
+      startDoc: doc,
+      startDir: indexDir,
+      startLedgerKey: currentLedgerKey,
+      startSourceIds: al.derived_from_sources,
+      originWhere: where,
+      strictFiles,
+      depth: depth + 1,
+      ancestors: baseAncestors,
+      activeNodes,
+      visitedNodes,
+      upstreamProvs,
+      requiredBlindSpots,
+      seenBlindSpotKeys,
+      transitiveUpstreamIds,
+      validateUpstreams: true,
+      err,
+    });
   }
 
+  for (const tid of transitiveUpstreamIds) upstreamSourceIds.add(tid);
+
   if (Array.isArray(al.upstream_provenance) && al.upstream_provenance.length > 0) {
-    if (upstreamProvs.length === 0) {
-      upstreamProvs.push(...al.upstream_provenance);
-    } else {
-      // 若同时存在快照与实读来源，以较严格（更低上限）校验防篡改
-      const realCeil = computeProvenanceCeiling(upstreamProvs);
-      const snapCeil = computeProvenanceCeiling(al.upstream_provenance);
-      if (realCeil && snapCeil && PROVENANCE_RANK[snapCeil] < PROVENANCE_RANK[realCeil]) {
-        upstreamProvs.length = 0;
-        upstreamProvs.push(snapCeil);
+    const normalizedSnaps = [];
+    for (const rawProv of al.upstream_provenance) {
+      const { value, deprecated } = normalizeProvenance(rawProv);
+      if (doc.contract_version === CURRENT_CONTRACT_VERSION && deprecated) {
+        err(
+          'invalid_provenance_enum',
+          `${where} audit_layer.upstream_provenance 包含已淘汰的 2.1.0 枚举 ${JSON.stringify(rawProv)}；source-index/3.0.0 仅允许 source | verified_derived | unverified_summary`,
+        );
+      } else if (deprecated) {
+        warn(
+          'deprecated_provenance_enum',
+          `${where} audit_layer.upstream_provenance 使用了已弃用枚举 ${JSON.stringify(rawProv)}（已映射为 ${value}），请迁移至 source-index/3.0.0`,
+        );
       }
+      if (value) normalizedSnaps.push(value);
+    }
+    if (normalizedSnaps.length > 0) {
+      // 同时存在快照与实读来源时合并做最差兜底防篡改
+      upstreamProvs.push(...normalizedSnaps);
     }
   }
 
   if (Array.isArray(al.upstream_blind_spots)) {
-    for (const bs of al.upstream_blind_spots) requiredBlindSpots.push(bs);
+    for (const bs of al.upstream_blind_spots) {
+      addUniqueBlindSpot(requiredBlindSpots, seenBlindSpotKeys, bs);
+      if (bs.source_id) {
+        transitiveUpstreamIds.add(bs.source_id);
+        upstreamSourceIds.add(bs.source_id);
+      }
+    }
   }
 
   const ceiling = computeProvenanceCeiling(upstreamProvs);
+  const { value: effSourceProv } = normalizeProvenance(source.provenance, { isVerifiedAnalysis: true });
   if (!ceiling) {
     err('verified_analysis_no_readable_upstream', `${where} verified_analysis 没有任何已读且具合法 provenance 的上游来源`);
-  } else if (source.provenance && PROVENANCE_RANK[source.provenance] > PROVENANCE_RANK[ceiling]) {
+  } else if (effSourceProv && PROVENANCE_RANK[effSourceProv] > PROVENANCE_RANK[ceiling]) {
     err(
       'verified_analysis_provenance_laundered',
-      `${where} provenance=${source.provenance} 超过上游上限 ${ceiling}（禁止洗白原始来源等级）`,
+      `${where} provenance=${source.provenance} 超过上游血统上限 ${ceiling}（禁止混源洗白或冒充原始 source）`,
     );
   }
 
-  const currentBlindSpots = doc.blind_spots || [];
-  for (const reqBs of requiredBlindSpots) {
-    const reqScope = reqBs.gap_scope ?? reqBs.scope;
-    const inherited = currentBlindSpots.some((cur) => {
-      const curScope = cur.gap_scope ?? cur.scope;
-      const sameBody = curScope === reqScope && cur.reason === reqBs.reason && cur.impact === reqBs.impact;
-      if (!sameBody) return false;
-      return (cur.source_id ?? null) === (reqBs.source_id ?? null) || cur.source_id === source.source_id;
-    });
-    if (!inherited) {
-      err(
-        'verified_analysis_blind_spot_missing',
-        `${where} 未完整继承上游盲区：${reqScope}（来源 ${reqBs.source_id ?? '全局'}）`,
-      );
+  if (checkBlindSpots) {
+    const currentBlindSpots = doc.blind_spots || [];
+    for (const reqBs of requiredBlindSpots) {
+      const reqScope = reqBs.gap_scope ?? reqBs.scope;
+      const inherited = currentBlindSpots.some((cur) => {
+        const curScope = cur.gap_scope ?? cur.scope;
+        const sameBody = curScope === reqScope && cur.reason === reqBs.reason && cur.impact === reqBs.impact;
+        if (!sameBody) return false;
+        return (
+          (cur.source_id ?? null) === (reqBs.source_id ?? null)
+          || cur.source_id === source.source_id
+          || (cur.source_id && transitiveUpstreamIds.has(cur.source_id))
+        );
+      });
+      if (!inherited) {
+        err(
+          'verified_analysis_blind_spot_missing',
+          `${where} 未完整继承上游盲区：${reqScope}（来源 ${reqBs.source_id ?? '全局'}）`,
+        );
+      }
     }
   }
 }
@@ -381,7 +611,10 @@ async function checkAuditLayer(doc, indexDir, source, where, sourcesById, opts, 
 
 function checkCoverage(doc, source, where, err, warn) {
   const c = source.coverage;
-  if (doc.contract_version === 'source-index/2.1.0' && c.scope !== undefined && c.scope !== null && c.read_scope === undefined) {
+  if (
+    (doc.contract_version === 'source-index/2.1.0' || doc.contract_version === CURRENT_CONTRACT_VERSION)
+    && c.scope !== undefined && c.scope !== null && c.read_scope === undefined
+  ) {
     warn('deprecated_scope_field', `${where} coverage.scope 已废弃，请迁移至 coverage.read_scope`);
   }
   if (c.status === 'sampled' || c.status === 'partial') {
@@ -399,15 +632,39 @@ function checkCoverage(doc, source, where, err, warn) {
 }
 
 function checkProvenance(doc, err, warn) {
-  if (doc.contract_version !== 'source-index/2.1.0') {
-    warn('provenance_unregistered', '契约是 2.0.0：未登记 provenance（primary/secondary/press/summary）。旧索引可读，但结论无法区分一手与二手；新索引请写 2.1.0 并逐条补上');
-    return;
+  const ver = doc.contract_version;
+  if (ver === 'source-index/2.0.0') {
+    warn('provenance_unregistered', '契约是 2.0.0：未登记 provenance（source/verified_derived/unverified_summary）。旧索引可读，但无法区分支撑依据与无原件摘要；新索引请写 3.0.0 并逐条补上');
   }
   doc.sources.forEach((s, i) => {
     const where = `sources[${i}](${s.source_id})`;
+    const isVa = s.audit_layer?.mode === 'verified_analysis';
+    if (!isBlank(s.provenance)) {
+      const { value: norm, deprecated } = normalizeProvenance(s.provenance, { isVerifiedAnalysis: isVa });
+      if (ver === CURRENT_CONTRACT_VERSION) {
+        if (!VALID_PROVENANCES.has(s.provenance)) {
+          err(
+            'invalid_provenance_enum',
+            `${where} provenance=${JSON.stringify(s.provenance)} 不属于 source-index/3.0.0 受控枚举（仅允许 source | verified_derived | unverified_summary）`,
+          );
+          return;
+        }
+      } else if (deprecated) {
+        warn(
+          'deprecated_provenance_enum',
+          `${where} 使用了已弃用的 ${ver} provenance=${JSON.stringify(s.provenance)}，已只读映射为 ${norm}；请迁移至 source-index/3.0.0`,
+        );
+      }
+      if (norm === 'verified_derived' && !isVa) {
+        err(
+          'verified_derived_requires_verified_analysis',
+          `${where} provenance=verified_derived 仅允许配对 audit_layer.mode=verified_analysis 使用`,
+        );
+      }
+    }
     if (isSkippedCoverage(s.coverage?.status)) return;
-    if (isBlank(s.provenance)) {
-      err('provenance_required', `${where} 契约 2.1.0 要求登记 provenance（primary/secondary/press/summary）—— 哈希只能证明文件没被改，证明不了内容可信`);
+    if (ver !== 'source-index/2.0.0' && isBlank(s.provenance)) {
+      err('provenance_required', `${where} 契约 ${ver} 要求登记 provenance（source/verified_derived/unverified_summary）—— 哈希只能证明文件没被改，证明不了内容血统可信`);
     }
   });
 }
@@ -415,7 +672,10 @@ function checkProvenance(doc, err, warn) {
 function checkBlindSpots(doc, seen, upstreamSourceIds, err, warn) {
   const bySource = new Map();
   (doc.blind_spots || []).forEach((b, i) => {
-    if (doc.contract_version === 'source-index/2.1.0' && b.scope !== undefined && b.gap_scope === undefined) {
+    if (
+      (doc.contract_version === 'source-index/2.1.0' || doc.contract_version === CURRENT_CONTRACT_VERSION)
+      && b.scope !== undefined && b.gap_scope === undefined
+    ) {
       warn('deprecated_scope_field', `blind_spots[${i}].scope 已废弃，请迁移至 blind_spots[${i}].gap_scope`);
     }
     const gapScope = b.gap_scope ?? b.scope;
@@ -438,12 +698,16 @@ function checkBlindSpots(doc, seen, upstreamSourceIds, err, warn) {
   }
 }
 
-export async function validateSourceIndexDoc(doc, indexDir, { strictFiles = false, stamp = false, _depth = 0 } = {}) {
+export async function validateSourceIndexDoc(
+  doc,
+  indexDir,
+  { strictFiles = false, stamp = false, _depth = 0, _absPath = null, _ancestors = null } = {},
+) {
   const errors = [];
   const warnings = [];
   const err = (code, message) => errors.push({ code, message });
   const warn = (code, message) => warnings.push({ code, message });
-  const schema = JSON.parse(readFileSync(SOURCE_INDEX_SCHEMA_PATH, 'utf8'));
+  const schema = loadSchemaCached(SOURCE_INDEX_SCHEMA_PATH);
 
   validateSchema(doc, schema, err, '$');
   if (errors.length) {
@@ -471,11 +735,23 @@ export async function validateSourceIndexDoc(doc, indexDir, { strictFiles = fals
     }
   });
 
+  const ancestors = new Set(_ancestors || []);
+  if (_absPath) ancestors.add(resolve(_absPath));
+
   for (let i = 0; i < doc.sources.length; i += 1) {
     const s = doc.sources[i];
     const where = `sources[${i}](${s.source_id})`;
     await checkOrigin(root, s, where, strictFiles, err, warn);
-    await checkAuditLayer(doc, indexDir, s, where, sourcesById, { strictFiles, depth: _depth }, err, warn);
+    await checkAuditLayer(
+      doc,
+      indexDir,
+      s,
+      where,
+      sourcesById,
+      { strictFiles, depth: _depth, absPath: _absPath, ancestors, upstreamSourceIds },
+      err,
+      warn,
+    );
     checkCoverage(doc, s, where, err, warn);
   }
   checkProvenance(doc, err, warn);
@@ -498,19 +774,33 @@ export async function validateSourceIndexDoc(doc, indexDir, { strictFiles = fals
 export async function validateSourceIndexFile(abs, { strictFiles = false, stamp = false, text = false } = {}) {
   if (!stamp) {
     const doc = JSON.parse(readFileSync(abs, 'utf8'));
-    const result = await validateSourceIndexDoc(doc, dirname(abs), { strictFiles, stamp: false });
+    const result = await validateSourceIndexDoc(doc, dirname(abs), { strictFiles, stamp: false, _absPath: abs });
     return { doc, ...result };
   }
   return withFileLock(abs, async () => {
     const doc = JSON.parse(readFileSync(abs, 'utf8'));
-    const result = await validateSourceIndexDoc(doc, dirname(abs), { strictFiles, stamp: true });
+    const legacyReasons = findLegacyLedgerReasons(doc);
+    if (legacyReasons.length > 0) {
+      return {
+        doc,
+        valid: false,
+        errors: [{
+          code: 'legacy_ledger_write_forbidden',
+          message: `deprecated_provenance_enum: 禁止对旧版台账盖章写入（${legacyReasons.join('；')}）；仅只读命令（validate/surface/audit/gate）兼容 2.1.0，请先迁移至 ${CURRENT_CONTRACT_VERSION}（source | verified_derived | unverified_summary）`,
+        }],
+        warnings: [],
+        checked: { sources: (doc?.sources || []).length, blind_spots: (doc?.blind_spots || []).length },
+      };
+    }
+    const result = await validateSourceIndexDoc(doc, dirname(abs), { strictFiles, stamp: true, _absPath: abs });
+    let stderr = null;
     if (result.valid) {
       const next = { ...doc, index_sha256: result.computed_index_sha256 };
       atomicWriteFile(abs, JSON.stringify(next, null, 2) + '\n');
-      if (!text) console.error(`已写入 index_sha256 = ${next.index_sha256}`);
+      if (!text) stderr = `已写入 index_sha256 = ${next.index_sha256}`;
       doc.index_sha256 = next.index_sha256;
     }
-    return { doc, ...result };
+    return { doc, stderr, ...result };
   });
 }
 
@@ -541,11 +831,83 @@ function readIndexFile(indexPath) {
   return { abs, doc };
 }
 
+function findLegacyLedgerReasons(doc) {
+  const reasons = [];
+  if (doc?.contract_version && doc.contract_version !== CURRENT_CONTRACT_VERSION) {
+    reasons.push(`contract_version=${doc.contract_version}`);
+  }
+  for (const s of doc?.sources || []) {
+    if (typeof s?.provenance === 'string' && Object.prototype.hasOwnProperty.call(LEGACY_PROVENANCE_MAP, s.provenance)) {
+      reasons.push(`sources[${s.source_id}].provenance=${s.provenance}`);
+    }
+    if (Array.isArray(s?.audit_layer?.upstream_provenance)) {
+      for (const rawProv of s.audit_layer.upstream_provenance) {
+        if (typeof rawProv === 'string' && Object.prototype.hasOwnProperty.call(LEGACY_PROVENANCE_MAP, rawProv)) {
+          reasons.push(`sources[${s.source_id}].audit_layer.upstream_provenance=${rawProv}`);
+        }
+      }
+    }
+  }
+  return reasons;
+}
+
+function assertWritableLedger(doc) {
+  const reasons = findLegacyLedgerReasons(doc);
+  if (reasons.length > 0) {
+    cliFail(
+      `legacy_ledger_write_forbidden (deprecated_provenance_enum): 禁止直接写入或覆盖旧版台账（${reasons.join('；')}）；仅只读命令（validate/surface/audit/gate）兼容 2.1.0，请先将台账迁移至 ${CURRENT_CONTRACT_VERSION}（source | verified_derived | unverified_summary）后再写入`,
+    );
+  }
+}
+
+async function validateWrittenVerifiedAnalysisLineage(doc, abs, builtList, { strictFiles = false } = {}) {
+  const vaEntries = builtList
+    .map((b) => b.entry)
+    .filter((entry) => entry?.audit_layer?.mode === 'verified_analysis' && !isSkippedCoverage(entry.coverage?.status));
+  if (vaEntries.length === 0) return;
+
+  const indexDir = dirname(abs);
+  const sourcesById = new Map((doc.sources || []).map((s) => [s.source_id, s]));
+  const upstreamSourceIds = new Set();
+  const ancestors = new Set([resolve(abs)]);
+  const errors = [];
+  const warnings = [];
+  const err = (code, message) => errors.push({ code, message });
+  const warn = (code, message) => warnings.push({ code, message });
+
+  for (const entry of vaEntries) {
+    const idx = (doc.sources || []).findIndex((s) => s.source_id === entry.source_id);
+    const where = `sources[${idx >= 0 ? idx : '?'}](${entry.source_id})`;
+    await checkVerifiedAnalysisLayer(
+      doc,
+      indexDir,
+      entry,
+      where,
+      sourcesById,
+      { strictFiles, depth: 0, absPath: abs, ancestors, upstreamSourceIds, checkBlindSpots: false },
+      err,
+      warn,
+    );
+  }
+
+  if (errors.length > 0) {
+    throw new CliExit(1, {
+      stdout: formatSourceIndexReport({
+        valid: false,
+        errors,
+        warnings,
+        checked: { sources: (doc.sources || []).length, blind_spots: (doc.blind_spots || []).length },
+      }, false),
+    });
+  }
+}
+
 async function writeDoc(abs, doc, { stamp = false, strictFiles = false } = {}) {
-  doc.contract_version = 'source-index/2.1.0';
+  assertWritableLedger(doc);
+  doc.contract_version = CURRENT_CONTRACT_VERSION;
   if (!Array.isArray(doc.blind_spots)) doc.blind_spots = [];
   if (stamp) {
-    const result = await validateSourceIndexDoc(doc, dirname(abs), { strictFiles, stamp: true });
+    const result = await validateSourceIndexDoc(doc, dirname(abs), { strictFiles, stamp: true, _absPath: abs });
     if (!result.valid) {
       throw new CliExit(1, { stdout: formatSourceIndexReport(result, false) });
     }
@@ -557,7 +919,7 @@ async function writeDoc(abs, doc, { stamp = false, strictFiles = false } = {}) {
   return doc;
 }
 
-async function cmdInit(argv) {
+async function cmdInit(argv, cwd) {
   const parsed = parseStrictArgs(argv, { values: ['--source-root'] });
   if (parsed.help) return { code: 0, stdout: LEDGER_SUBCOMMAND_HELP.init.trimEnd() };
   const outFile = parsed.positionals[0];
@@ -565,16 +927,16 @@ async function cmdInit(argv) {
   if (!outFile || isBlank(sourceRoot)) {
     cliFail('用法：node fact-check.mjs ledger init <source-index.json> --source-root <dir>');
   }
-  const abs = resolve(outFile);
+  const abs = resolve(cwd, outFile);
   mkdirSync(dirname(abs), { recursive: true });
   const doc = {
-    contract_version: 'source-index/2.1.0',
+    contract_version: CURRENT_CONTRACT_VERSION,
     source_root: sourceRoot.trim(),
     index_sha256: null,
     sources: [],
     blind_spots: [],
   };
-  withFileLock(abs, () => {
+  await withFileLock(abs, () => {
     atomicWriteFile(abs, JSON.stringify(doc, null, 2) + '\n');
   });
   return { code: 0, stdout: JSON.stringify({ ok: true, command: 'init', path: abs, source_root: doc.source_root }, null, 2) };
@@ -798,10 +1160,17 @@ async function validateAndBuildEntry(indexDir, sourceRoot, spec) {
 
   const skipped = isSkippedCoverage(coverageStatus);
   if (provenance !== undefined && !VALID_PROVENANCES.has(provenance)) {
-    cliFail(`${errPrefix}非法 provenance ${JSON.stringify(provenance)}；必须是 primary | secondary | press | summary`);
+    cliFail(`${errPrefix}非法 provenance ${JSON.stringify(provenance)}；必须是 source | verified_derived | unverified_summary`);
   }
   if (!skipped && provenance === undefined) {
-    cliFail(`${errPrefix}provenance 为必填项（primary | secondary | press | summary），非 unread/excluded 来源绝不允许缺省或静默设为 primary`);
+    cliFail(`${errPrefix}provenance 为必填项（source | verified_derived | unverified_summary），非 unread/excluded 来源绝不允许缺省或静默伪造`);
+  }
+  const mode = spec.mode ?? 'source_file';
+  if (provenance === 'verified_derived' && mode !== 'verified_analysis') {
+    cliFail(`${errPrefix}verified_derived_requires_verified_analysis: provenance=verified_derived 仅允许配对 --mode verified_analysis 使用`);
+  }
+  if (!skipped && mode === 'verified_analysis' && provenance === 'source') {
+    cliFail(`${errPrefix}verified_analysis_provenance_laundered: mode=verified_analysis 严禁声明 provenance=source，仅允许 verified_derived 或 unverified_summary`);
   }
   if (!skipped && isBlank(role)) {
     cliFail(`${errPrefix}非 unread/excluded 来源必须提供非空 role`);
@@ -911,7 +1280,7 @@ function applyBuiltEntries(doc, builtList) {
   }
 }
 
-async function cmdRegister(argv) {
+async function cmdRegister(argv, cwd) {
   const parsed = parseStrictArgs(argv, {
     booleans: ['--stamp', '--strict-files'],
     values: [
@@ -927,7 +1296,7 @@ async function cmdRegister(argv) {
   if (parsed.help) return { code: 0, stdout: LEDGER_SUBCOMMAND_HELP.register.trimEnd() };
   const indexFile = parsed.positionals[0];
   if (!indexFile) cliFail('用法：node fact-check.mjs ledger register <source-index.json> --id <id> --path <rel> --kind <kind> ...');
-  const abs = resolve(indexFile);
+  const abs = resolve(cwd, indexFile);
   if (!existsSync(abs)) cliFail(`找不到来源索引文件：${abs}`);
 
   const spec = flagsToSpec(parsed.flags);
@@ -935,10 +1304,12 @@ async function cmdRegister(argv) {
   const strictFiles = Boolean(parsed.flags['--strict-files']);
   const updated = await withFileLock(abs, async () => {
     const { doc } = readIndexFile(abs);
+    assertWritableLedger(doc);
     const indexDir = dirname(abs);
     const sourceRoot = resolve(indexDir, doc.source_root || '.');
     const built = await validateAndBuildEntry(indexDir, sourceRoot, spec);
     applyBuiltEntries(doc, [built]);
+    await validateWrittenVerifiedAnalysisLineage(doc, abs, [built], { strictFiles });
     return writeDoc(abs, doc, { stamp, strictFiles });
   });
   return {
@@ -947,7 +1318,7 @@ async function cmdRegister(argv) {
   };
 }
 
-async function cmdRegisterBatch(argv) {
+async function cmdRegisterBatch(argv, cwd, stdin) {
   const parsed = parseStrictArgs(argv, {
     booleans: ['--stamp', '--strict-files'],
     values: ['--batch-file'],
@@ -955,17 +1326,19 @@ async function cmdRegisterBatch(argv) {
   if (parsed.help) return { code: 0, stdout: LEDGER_SUBCOMMAND_HELP['register-batch'].trimEnd() };
   const indexFile = parsed.positionals[0];
   if (!indexFile) cliFail('用法：node fact-check.mjs ledger register-batch <source-index.json> [--batch-file <path>] [--stamp] [--strict-files]');
-  const abs = resolve(indexFile);
+  const abs = resolve(cwd, indexFile);
   if (!existsSync(abs)) cliFail(`找不到来源索引文件：${abs}`);
 
   const batchFile = strFlag(parsed.flags, '--batch-file');
   let rawBatch;
   if (batchFile !== undefined) {
-    const absBatch = resolve(batchFile);
+    const absBatch = resolve(cwd, batchFile);
     if (!existsSync(absBatch) || !statSync(absBatch).isFile()) {
       cliFail(`找不到批量登记文件：${absBatch}`);
     }
     rawBatch = readFileSync(absBatch, 'utf8');
+  } else if (stdin !== undefined && stdin !== null) {
+    rawBatch = String(stdin);
   } else {
     rawBatch = readFileSync(0, 'utf8');
   }
@@ -985,6 +1358,7 @@ async function cmdRegisterBatch(argv) {
   const strictFiles = Boolean(parsed.flags['--strict-files']);
   const updated = await withFileLock(abs, async () => {
     const { doc } = readIndexFile(abs);
+    assertWritableLedger(doc);
     const indexDir = dirname(abs);
     const sourceRoot = resolve(indexDir, doc.source_root || '.');
     const builtList = [];
@@ -992,6 +1366,7 @@ async function cmdRegisterBatch(argv) {
       builtList.push(await validateAndBuildEntry(indexDir, sourceRoot, spec));
     }
     applyBuiltEntries(doc, builtList);
+    await validateWrittenVerifiedAnalysisLineage(doc, abs, builtList, { strictFiles });
     return writeDoc(abs, doc, { stamp, strictFiles });
   });
 
@@ -1007,7 +1382,7 @@ async function cmdRegisterBatch(argv) {
   };
 }
 
-async function cmdBlindSpot(argv) {
+async function cmdBlindSpot(argv, cwd) {
   const parsed = parseStrictArgs(argv, {
     booleans: ['--stamp', '--strict-files'],
     values: ['--source-id', '--gap-scope', '--reason', '--impact'],
@@ -1015,7 +1390,7 @@ async function cmdBlindSpot(argv) {
   if (parsed.help) return { code: 0, stdout: LEDGER_SUBCOMMAND_HELP['blind-spot'].trimEnd() };
   const indexFile = parsed.positionals[0];
   if (!indexFile) cliFail('用法：node fact-check.mjs ledger blind-spot <source-index.json> [--source-id <id>] --gap-scope <str> --reason <str> --impact <str> [--stamp]');
-  const abs = resolve(indexFile);
+  const abs = resolve(cwd, indexFile);
   if (!existsSync(abs)) cliFail(`找不到来源索引文件：${abs}`);
   const sourceId = strFlag(parsed.flags, '--source-id') ?? null;
   const gapScope = strFlag(parsed.flags, '--gap-scope');
@@ -1028,6 +1403,7 @@ async function cmdBlindSpot(argv) {
   const strictFiles = Boolean(parsed.flags['--strict-files']);
   const updated = await withFileLock(abs, async () => {
     const { doc } = readIndexFile(abs);
+    assertWritableLedger(doc);
     if (sourceId !== null && !doc.sources.some((s) => s.source_id === sourceId)) {
       cliFail(`blind-spot 指向的 source_id 不存在：${sourceId}`);
     }
@@ -1040,7 +1416,7 @@ async function cmdBlindSpot(argv) {
   };
 }
 
-async function cmdImportAnalysis(argv) {
+async function cmdImportAnalysis(argv, cwd) {
   const parsed = parseStrictArgs(argv, {
     booleans: ['--stamp', '--strict-files'],
     values: ['--manifest', '--from-analysis', '--id', '--provenance', '--role'],
@@ -1053,7 +1429,7 @@ async function cmdImportAnalysis(argv) {
     cliFail('用法：node fact-check.mjs ledger import-analysis <source-index.json> (--manifest <verified-analysis.json> | --from-analysis <run-dir>) [--stamp]');
   }
 
-  let absManifest = resolve(manifestOpt ?? fromAnalysisOpt);
+  let absManifest = resolve(cwd, manifestOpt ?? fromAnalysisOpt);
   if (existsSync(absManifest) && statSync(absManifest).isDirectory()) {
     const candidate = resolve(absManifest, 'verified-analysis.json');
     if (!existsSync(candidate)) {
@@ -1095,45 +1471,73 @@ async function cmdImportAnalysis(argv) {
     cliFail(`上游来源台账不存在：${absUpIdx}`);
   }
   const upDoc = JSON.parse(readFileSync(absUpIdx, 'utf8'));
-  const upVal = await validateSourceIndexDoc(upDoc, dirname(absUpIdx), { strictFiles: Boolean(parsed.flags['--strict-files']), stamp: false });
+  const upVal = await validateSourceIndexDoc(upDoc, dirname(absUpIdx), {
+    strictFiles: Boolean(parsed.flags['--strict-files']),
+    stamp: false,
+    _absPath: absUpIdx,
+  });
   if (!upVal.valid) {
     cliFail(`上游来源台账未通过校验：${upVal.errors.map((e) => `${e.code}: ${e.message}`).join('; ')}`);
   }
 
-  const upById = new Map((upDoc.sources || []).map((s) => [s.source_id, s]));
+  const lineageErrors = [];
   const upstreamProvs = [];
-  for (const upId of manifest.derived_from_sources) {
-    const upSrc = upById.get(upId);
-    if (!upSrc) cliFail(`manifest.derived_from_sources 在上游台账中不存在：${upId}`);
-    if (!isSkippedCoverage(upSrc.coverage?.status) && upSrc.provenance) {
-      upstreamProvs.push(upSrc.provenance);
-    }
+  const rawCollectedSpots = [];
+  const seenBlindSpotKeys = new Set();
+  const transitiveUpstreamIds = new Set();
+  await collectLineageRecursive({
+    startDoc: upDoc,
+    startDir: dirname(absUpIdx),
+    startLedgerKey: absUpIdx,
+    startSourceIds: manifest.derived_from_sources,
+    originWhere: `import-analysis(${sourceId})`,
+    strictFiles: Boolean(parsed.flags['--strict-files']),
+    depth: 1,
+    ancestors: new Set([absUpIdx]),
+    activeNodes: new Set(),
+    visitedNodes: new Set(),
+    upstreamProvs,
+    requiredBlindSpots: rawCollectedSpots,
+    seenBlindSpotKeys,
+    transitiveUpstreamIds,
+    validateUpstreams: false,
+    err: (code, message) => lineageErrors.push({ code, message }),
+  });
+  if (lineageErrors.length > 0) {
+    cliFail(lineageErrors.map((e) => `${e.code}: ${e.message}`).join('; '));
   }
+
   const ceiling = computeProvenanceCeiling(upstreamProvs);
   if (!ceiling) {
     cliFail('上游 derived_from_sources 不含任何已读且带合法 provenance 的来源，无法导入');
   }
   const overrideProv = strFlag(parsed.flags, '--provenance');
   if (overrideProv && !VALID_PROVENANCES.has(overrideProv)) {
-    cliFail(`非法 --provenance：${overrideProv}`);
+    cliFail(`非法 --provenance：${overrideProv}（必须是 source | verified_derived | unverified_summary）`);
   }
   if (overrideProv && PROVENANCE_RANK[overrideProv] > PROVENANCE_RANK[ceiling]) {
-    cliFail(`verified_analysis_provenance_laundered: --provenance=${overrideProv} 超过上游上限 ${ceiling}`);
+    cliFail(`verified_analysis_provenance_laundered: --provenance=${overrideProv} 超过上游血统上限 ${ceiling}`);
   }
   const finalProv = overrideProv ?? ceiling;
 
-  const absTarget = resolve(indexFile);
+  const absTarget = resolve(cwd, indexFile);
   if (!existsSync(absTarget)) cliFail(`找不到目标来源索引文件：${absTarget}`);
   const stamp = Boolean(parsed.flags['--stamp']);
   const strictFiles = Boolean(parsed.flags['--strict-files']);
 
-  const derivedSet = new Set(manifest.derived_from_sources);
-  const inheritedRawSpots = (upDoc.blind_spots || []).filter(
-    (b) => !b.source_id || derivedSet.has(b.source_id),
-  );
+  // Deduplicate transitive blind spots that share identical (gap_scope, reason, impact)
+  const inheritedRawSpots = [];
+  const seenBodyKeys = new Set();
+  for (const b of rawCollectedSpots) {
+    const bk = blindSpotBodyKey(b);
+    if (seenBodyKeys.has(bk)) continue;
+    seenBodyKeys.add(bk);
+    inheritedRawSpots.push(b);
+  }
 
   const updated = await withFileLock(absTarget, async () => {
     const { doc } = readIndexFile(absTarget);
+    assertWritableLedger(doc);
     const targetDir = dirname(absTarget);
     const targetSourceRoot = resolve(targetDir, doc.source_root || '.');
     const relOrigin = toPosixRelative(targetSourceRoot, absReport);
@@ -1202,29 +1606,29 @@ async function cmdImportAnalysis(argv) {
   };
 }
 
-async function cmdStamp(argv) {
+async function cmdStamp(argv, cwd) {
   const parsed = parseStrictArgs(argv, {
     booleans: ['--strict-files', '--text'],
   });
   if (parsed.help) return { code: 0, stdout: LEDGER_SUBCOMMAND_HELP.stamp.trimEnd() };
   const indexFile = parsed.positionals[0];
   if (!indexFile) cliFail('用法：node fact-check.mjs ledger stamp <source-index.json> [--strict-files] [--text]');
-  const abs = resolve(indexFile);
+  const abs = resolve(cwd, indexFile);
   if (!existsSync(abs)) cliFail(`找不到文件：${abs}`);
   const strictFiles = Boolean(parsed.flags['--strict-files']);
   const text = Boolean(parsed.flags['--text']);
   const result = await validateSourceIndexFile(abs, { strictFiles, stamp: true, text });
-  return { code: result.valid ? 0 : 1, stdout: formatSourceIndexReport(result, text) };
+  return { code: result.valid ? 0 : 1, stdout: formatSourceIndexReport(result, text), stderr: result.stderr ?? null };
 }
 
-async function cmdValidate(argv) {
+async function cmdValidate(argv, cwd) {
   const parsed = parseStrictArgs(argv, {
     booleans: ['--strict-files', '--stamp', '--text'],
   });
   if (parsed.help) return { code: 0, stdout: LEDGER_SUBCOMMAND_HELP.validate.trimEnd() };
   const indexFile = parsed.positionals[0];
   if (!indexFile) cliFail('用法：node fact-check.mjs ledger validate <source-index.json> [--text] [--strict-files] [--stamp]');
-  const abs = resolve(indexFile);
+  const abs = resolve(cwd, indexFile);
   if (!existsSync(abs)) cliFail(`找不到文件：${abs}`);
   const strictFiles = Boolean(parsed.flags['--strict-files']);
   const stamp = Boolean(parsed.flags['--stamp']);
@@ -1235,10 +1639,11 @@ async function cmdValidate(argv) {
   } catch (e) {
     cliFail(`不是合法 JSON：${e.message}`);
   }
-  return { code: result.valid ? 0 : 1, stdout: formatSourceIndexReport(result, text) };
+  return { code: result.valid ? 0 : 1, stdout: formatSourceIndexReport(result, text), stderr: result.stderr ?? null };
 }
 
-export async function runLedgerCommand(argv) {
+export async function runLedgerCommand(argv, options = {}) {
+  const cwd = options.cwd ? resolve(options.cwd) : process.cwd();
   const [sub, ...rest] = argv;
   if (!sub || sub === '--help' || sub === '-h' || sub === 'help') {
     return { code: 0, stdout: LEDGER_HELP.trimEnd() };
@@ -1246,12 +1651,12 @@ export async function runLedgerCommand(argv) {
   if (!LEDGER_SUBCOMMAND_HELP[sub]) {
     cliFail(`未知 ledger 子命令：${sub}\n\n${LEDGER_HELP.trimEnd()}`);
   }
-  if (sub === 'init') return cmdInit(rest);
-  if (sub === 'register') return cmdRegister(rest);
-  if (sub === 'register-batch') return cmdRegisterBatch(rest);
-  if (sub === 'blind-spot') return cmdBlindSpot(rest);
-  if (sub === 'import-analysis') return cmdImportAnalysis(rest);
-  if (sub === 'stamp') return cmdStamp(rest);
-  if (sub === 'validate') return cmdValidate(rest);
+  if (sub === 'init') return cmdInit(rest, cwd);
+  if (sub === 'register') return cmdRegister(rest, cwd);
+  if (sub === 'register-batch') return cmdRegisterBatch(rest, cwd, options.stdin);
+  if (sub === 'blind-spot') return cmdBlindSpot(rest, cwd);
+  if (sub === 'import-analysis') return cmdImportAnalysis(rest, cwd);
+  if (sub === 'stamp') return cmdStamp(rest, cwd);
+  if (sub === 'validate') return cmdValidate(rest, cwd);
   cliFail(`未知 ledger 子命令：${sub}`);
 }

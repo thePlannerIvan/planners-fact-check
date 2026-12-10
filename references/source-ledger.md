@@ -1,14 +1,16 @@
-# 来源台账规程（Branch A：`source-index/2.1.0`）
+# 来源台账规程（Branch A：`source-index/3.0.0`）
 
 适用于负责建账、登记来源、导入`可继承的分析结果（verified_analysis）`与补齐`未读盲区（Blind Spot）`的上游代理（`planners-quali-box`、`planners-quanti-box`、`planners-proposal`、`planners-bypage`）。字段契约以唯一真源 [contracts/source-index.schema.json](../contracts/source-index.schema.json) 为准，完整命令参数以 `node "<F>/scripts/fact-check.mjs" ledger <subcommand> --help` 为准。
 
 ## 核心纪律
 
 1. **统一 CLI 写盘**：始终通过 `fact-check.mjs ledger` 维护 `source-index.json`，保持原子写盘与跨进程文件锁，确保文件级 `source_id` 符合安全字符集 `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`（不含冒号、斜杠与 `..`，与定性语料记录级 `record_id` 严格区分）。
-2. **四级`来源等级（Provenance）`与哈希分离**：
-   - `origin.sha256`（流式计算）只证明本地文件未变动；可引用上限由 `provenance` 决定。
-   - `primary`（一手原文 / 原始数据）与 `secondary`（二手分析）可作为结论依据；`press` 须在成稿中标明媒体转述；**`summary`（二次摘要）仅作检索线索，严禁作为结论证据**。
-   - 非 `unread`/`excluded` 来源必须显式传入 `--provenance` 与 `--role`，系统绝不静默默认 `primary`。
+2. **血统式三值`来源等级（Provenance）`与哈希分离**：
+   - `origin.sha256`（流式计算）只证明本地文件未变动；可引用上限由 `provenance` 血统枚举决定：
+     - `source`：用户或调研直接提供的原始输入资料（表格、财报、行研、新闻原文、访谈/评论导出），可作为最终结论依据；
+     - `verified_derived`：仅由分析箱确定性门禁通过后签发、并显式挂链回上游可读原始 `source_id` 的加工产物（**仅允许配对 `audit_layer.mode: "verified_analysis"`**）；
+     - **`unverified_summary`：无原件支撑的 AI 摘要或二手笔记，仅作检索线索，严禁充当结论证据**。
+   - 非 `unread`/`excluded` 来源必须显式传入 `--provenance` 与 `--role`，系统绝不静默伪造；CLI 写入器仅接受并输出 `source-index/3.0.0` 新枚举，读取旧 `source-index/2.1.0` 台账时自动将 `primary|secondary|press → source`、`summary → unverified_summary` 并输出 `deprecated_provenance_enum` 警告。
 3. **严格分离 `--read-scope` 与 `--gap-scope`**：
    - `--read-scope` 写入 `coverage.read_scope`，仅记录实际完成核读或纳入分析的区间。
    - `--gap-scope` 写入 `blind_spots[].gap_scope`，仅记录因局部读取、抽样或介质限制未能核验的缺口区间。
@@ -27,15 +29,15 @@
 # 1. 初始化来源台账
 node "<F>/scripts/fact-check.mjs" ledger init work/source-index.json --source-root ../raw
 
-# 2. 登记完整一手来源并盖章
+# 2. 登记完整原始来源并盖章
 node "<F>/scripts/fact-check.mjs" ledger register work/source-index.json \
-  --id src-survey --path survey.md --kind document --role "消费者一手调研" \
-  --provenance primary --stamp
+  --id src-survey --path survey.md --kind document --role "消费者原始调研" \
+  --provenance source --stamp
 
 # 3. 登记局部读取来源（显式区分已读范围与未读缺口）
 node "<F>/scripts/fact-check.mjs" ledger register work/source-index.json \
   --id src-report --path report.pdf --kind document --role "行业年报" \
-  --provenance secondary --mode audit_companion --audit-path audit/report.txt \
+  --provenance source --mode audit_companion --audit-path audit/report.txt \
   --audit-method pdftotext-layout --anchor-marks "=== PAGE n ===" \
   --coverage partial --read-scope "第 1-5 页执行摘要" \
   --gap-scope "第 6-30 页区域分拆附录" --reason "扫描件模糊未提取" \
@@ -64,8 +66,9 @@ node "<F>/scripts/fact-check.mjs" ledger import-analysis <Project>/.planners/sou
 ```
 
 - **继承与校验规则**：
-  - `provenance` 自动继承且永远受限于上游来源最高非摘要等级；若上游全为 `summary`，该条目仍锁定为 `summary`（不可提级，且会被下游 `surface` 与 `gate` 排除）。
-  - 上游台账中的全部相关 `blind_spots[]` 自动并入下游台账；若下游删改或丢弃任一上游盲区，校验即报 `verified_analysis_blind_spot_missing`。
+  - `provenance` 按**最差兜底（weakest-link）**自动计算：上游全部为合法可读的 `source`/`verified_derived` 时签发 `verified_derived`（绝不可冒充原始 `source`）；只要上游混入任意 `unverified_summary`，一律降级锁定为 `unverified_summary`（绝不混源洗白，且被下游 `surface` 与 `gate` 排除）。
+  - 严禁将 `unread` 或 `excluded` 来源列入 `derived_from_sources`（触发 `verified_analysis_skipped_upstream` 硬错）。
+  - 跨多层 `upstream_source_index` 链路递归合并（带环路检测）全部上游 `blind_spots[]`；下游删改或丢弃任一上游盲区，校验即报 `verified_analysis_blind_spot_missing`。
   - 所有 `analysis_artifacts` 均固定流式 SHA-256，内容改动即触发 `verified_analysis_artifact_hash_mismatch`。
 
 ## 校验与盖章完成判据

@@ -25,8 +25,8 @@ node "<F>/scripts/fact-check.mjs" surface <成品> \
 预扫产出关键字段：
 - `artifact.sha256`：成品的标准原始字节 SHA-256（与全库下游工具口径一致）。
 - `surface_sha256`：当前预扫快照指纹，用于将核查结论绑定到当前成品版本。
-- `unmatched_in_sources[]`：在合法可读来源与`可继承的分析结果（verified_analysis）`结构化产物中均未出现过的阿拉伯数字与中文数字/成数（如 `八成`、`百分之八十`、`三倍`）。
-  - 合法数字池自动排除 `provenance: "summary"`、`unread`、`excluded` 来源，跳过 JSONL 中的哈希与技术 ID，跳过 Markdown 围栏代码块、行内代码、ATX 标题序号与图片/链接目标路径。
+- `unmatched_in_sources[]`：在合法可读来源与`可继承的分析结果（verified_analysis）`结构化产物中均未出现过的带符号阿拉伯数字（保留前置负号拦截 `+15%` 写反 `-15%`，按标准三位千分位分组不粘连 `2024,2025`）与中文复合数字/成数（如 `八成`、`一成半`、`三亿五千万`、`一万五千`、`百分之八十`、`三倍`）。
+  - 合法数字池自动排除 `provenance: "unverified_summary"`（含 2.1.0 只读兼容 `summary`）、`unread`、`excluded` 来源，跳过 JSONL 中的哈希与技术 ID，按 UTF-16 精确偏移屏蔽 Markdown 围栏代码块、行内代码、ATX 标题序号与图片/链接目标路径（兼容 Emoji 代理对）。
   - 对 `verified_analysis` 来源自动消费 `analysis-results.json`、`metrics-ledger.json`、`evidence-index.json` 并做小数/百分数、千分位/万亿及 1–2 位舍入等价归一。
   - 四位数事实年份（如 `2024`）默认归类为 `quoted` 须照来源核实，不排除为 `non_factual`。
 
@@ -44,10 +44,10 @@ node "<F>/scripts/fact-check.mjs" surface <成品> \
   - `derived`：必须摊开 `check` 结构化算式；
   - `planned`：在 `note` 或 `finding` 写清方案设定出处；
   - `non_factual`：在 `note` 或 `finding` 写清非事实理由；
-  - `quoted`：判为 `correct` 时必须附合法非 `summary` 的 `evidence`，否则判 `confirmed` 或 `no_source`。
+  - `quoted`：判为 `correct` 时必须附合法可读且非 `unverified_summary`（且非 `unread`/`excluded`）的 `evidence`，否则判 `confirmed` 或 `no_source`。
 - **衍生算式结构化摊开**：所有 `class === "derived"` 必须填写 `check`：
   - 使用 `op`（`ratio` | `pct` | `growth` | `diff` | `sum` | `product`）配 `numerator`/`denominator`/`values`，或使用安全四则表达式 `formula`；
-  - 同时填写 `reported`、`recomputed`、`agrees` 与可选 `tolerance`，由内置无 `eval` 解析器确定性复算。
+  - 必须同时填写可解析的 `reported` 与 `recomputed` 以及 `agrees`（严禁填写自定义 `tolerance`）；内置无 `eval` 解析器对精确运算（`sum`/`diff`/`product`）使用浮点微容差，对非精确运算按成稿末位显示精度半个单位与相对误差上限联合判定。
 
 ### 步骤 4：双终态校验、返修与交付`门禁（Gate）`
 
@@ -60,9 +60,8 @@ node "<F>/scripts/fact-check.mjs" gate <fact-audit.json> [--surface <surface.jso
 ```
 
 - **发现真实错误时的收口（终态 1）**：存在 `confirmed` 或 `no_source` 项时，如实写清 `finding` 与 `note` 改稿指引（严禁为了通过 `gate` 将真实错误降级为 `correct` 或擅自标为 `accepted_with_caveat`），通过 `audit`（退出码 `0`）后即交回作者修稿，待改稿后重跑 `surface` 与续检。
-- **终审放行时的门禁（终态 2）**：`gate` 强制执行五项阻断检查，任一不通过即返回非零退出码：
-1. **契约与来源台账整体验证**：校验 `fact-audit/1.1.0` 结构，并连带校验 `source-index.json`（拦截空来源、缺 `provenance`、缺盲区、篡改哈希或非法 `verified_analysis`）。
-2. **成品与预扫指纹绑定**：校验 `artifact.sha256`（原始字节）、`surface.sha256`、`surface.artifact.sha256` 与 `source_index.index_sha256` 一致，且全部台账盲区已完整抄入 `fact-audit.json`。
-3. **孤儿数字全交待**：`unmatched_in_sources[]`（含中文成数）中无遗漏条目，且 `non_factual`/`planned` 有说明、`quoted/correct` 有合法 `evidence`。
-4. **衍生算式脚本复算**：`derived` 缺 `check`、复算值与 `recomputed` 不符、或 `reported`/`agrees`/`verdict` 矛盾均直接阻断。
-5. **来源上限与零未解错误**：禁止引用不存在的 `source_id` 或 `provenance: "summary"` 来源作证据；拦截全部 `pending`、`confirmed`（`confirmed_unresolved`）与 `no_source`（`no_source_unresolved`）。仅当用户真人明确拍板并记录 `verdict: "accepted_with_caveat"`、`decided_by: "human"` 与非空 `note` 时方可放行。
+- **终审放行时的门禁（终态 2）**：`gate` 连带全量校验来源台账（`source-index/3.0.0`，只读兼容 `2.1.0`）并强制执行四条轻确定性护栏（ADR-0003），任一不通过即返回非零退出码：
+1. **成品与预扫规范哈希强绑定**：校验 `artifact.sha256`（原始字节）、重算并比对 `surface.json` 的规范内容哈希 `surface_sha256`（拦截手工删空孤儿清单）、核验 `surface.artifact.sha256`、`surface.source_index.index_sha256` 与最新台账一致，且全部台账盲区已完整抄入 `fact-audit.json`。
+2. **孤儿数字全交待**：`unmatched_in_sources[]`（含负号数字与中文复合数字/成数）中无遗漏条目，且 `non_factual`/`planned` 有说明、`quoted/correct` 有合法 `evidence`。
+3. **衍生算式零放水脚本复算**：`derived` 缺 `check`、缺可解析 `reported`/`recomputed`、夹带非法 `tolerance`、复算值与 `recomputed` 不符、或 `reported`/`agrees`/`verdict` 矛盾均直接阻断。
+4. **血统上限、禁入规则与零未解错误**：禁止引用不存在的 `source_id`、`provenance: "unverified_summary"`（含旧 `summary`）以及 `unread`/`excluded` 来源作证据；拦截全部 `pending`、`confirmed`（`confirmed_unresolved`）与 `no_source`（`no_source_unresolved`）。仅当用户真人明确拍板并记录 `verdict: "accepted_with_caveat"`、`decided_by: "human"` 与非空 `note` 时方可放行。

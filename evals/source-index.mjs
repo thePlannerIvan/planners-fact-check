@@ -1,29 +1,19 @@
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
+import { runLedger } from '../scripts/api.mjs';
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-const ROOT = resolve(HERE, '..');
-const FACT_CHECK = join(ROOT, 'scripts', 'fact-check.mjs');
 const sha = (buf) => createHash('sha256').update(buf).digest('hex');
 
-export function runSourceIndexEvals({ ok, bad }) {
+export async function runSourceIndexEvals({ ok, bad }) {
   const tmpDirs = [];
   let badSamples = 0;
   let structural = 0;
 
-  function run(dir, args = []) {
-    const r = spawnSync(process.execPath, [FACT_CHECK, 'ledger', 'validate', join(dir, 'source-index.json'), ...args], { encoding: 'utf8' });
-    let parsed = null;
-    try {
-      parsed = JSON.parse(r.stdout);
-    } catch {
-      /* 非 JSON 输出 */
-    }
-    return { code: r.status, out: parsed, stdout: r.stdout, stderr: r.stderr };
+  async function run(dir, args = []) {
+    const r = await runLedger(['validate', join(dir, 'source-index.json'), ...args]);
+    return { code: r.status, out: r.json, stdout: r.stdout, stderr: r.stderr };
   }
   const codes = (res) => (res.out?.errors || []).map((e) => e.code);
 
@@ -72,8 +62,8 @@ export function runSourceIndexEvals({ ok, bad }) {
   console.log('\n[好样例]');
   {
     const d = fixture('good');
-    run(d, ['--stamp']);
-    const res2 = run(d);
+    await run(d, ['--stamp']);
+    const res2 = await run(d);
     if (res2.code === 0 && res2.out?.valid === true) ok('干净索引通过，且盖章后复算一致');
     else bad(`干净索引未通过：${JSON.stringify(codes(res2))} ${res2.stderr || ''}`);
     const warnCodes = (res2.out?.warnings || []).map((w) => w.code);
@@ -81,12 +71,68 @@ export function runSourceIndexEvals({ ok, bad }) {
     else bad(`2.0.0 未给出 provenance 的 legacy 警告：${JSON.stringify(warnCodes)}`);
   }
 
-  console.log('\n[2.1.0 —— provenance 必填]');
+  console.log('\n[3.0.0 —— 血统式三值 provenance 必填]');
+  {
+    const d = fixture('v3-prov-missing', (i) => {
+      i.contract_version = 'source-index/3.0.0';
+      i.sources[0].coverage.read_scope = null;
+      delete i.sources[0].coverage.scope;
+    });
+    const res = await run(d);
+    if (res.code !== 0 && codes(res).includes('provenance_required')) ok('3.0.0 缺 provenance 被拦下');
+    else bad(`3.0.0 缺 provenance 未被拦下：${JSON.stringify(codes(res))}`);
+  }
+  {
+    const d = fixture('v3-prov-ok', (i) => {
+      i.contract_version = 'source-index/3.0.0';
+      i.sources[0].provenance = 'source';
+      i.sources[0].coverage.read_scope = null;
+      delete i.sources[0].coverage.scope;
+    });
+    const res = await run(d);
+    if (res.code === 0 && res.out?.valid === true && (res.out?.warnings || []).length === 0) {
+      ok('3.0.0 带 provenance=source 干净通过（零弃用告警）');
+    } else {
+      bad(`3.0.0 带 provenance 未通过：${JSON.stringify(codes(res))} warnings=${JSON.stringify(res.out?.warnings)}`);
+    }
+  }
+  {
+    const d = fixture('v3-prov-legacy', (i) => {
+      i.contract_version = 'source-index/3.0.0';
+      i.sources[0].provenance = 'primary';
+    });
+    const res = await run(d);
+    if (res.code !== 0 && codes(res).includes('invalid_provenance_enum')) ok('3.0.0 拒收已淘汰旧枚举 primary');
+    else bad(`3.0.0 未拒收旧枚举 primary：${JSON.stringify(codes(res))}`);
+  }
+  {
+    const d = fixture('v3-prov-vd-nonva', (i) => {
+      i.contract_version = 'source-index/3.0.0';
+      i.sources[0].provenance = 'verified_derived';
+    });
+    const res = await run(d);
+    if (res.code !== 0 && codes(res).includes('verified_derived_requires_verified_analysis')) {
+      ok('3.0.0 禁止非 verified_analysis 使用 verified_derived');
+    } else {
+      bad(`非 verified_analysis 使用 verified_derived 未被拦下：${JSON.stringify(codes(res))}`);
+    }
+  }
+  {
+    const d = fixture('v3-prov-bad', (i) => {
+      i.contract_version = 'source-index/3.0.0';
+      i.sources[0].provenance = 'official';
+    });
+    const res = await run(d);
+    if (res.code !== 0 && codes(res).includes('enum')) ok('非法 provenance 被 schema enum 拦下');
+    else bad(`非法 provenance 未被拦下：${JSON.stringify(codes(res))}`);
+  }
+
+  console.log('\n[2.1.0 —— 只读兼容与弃用告警]');
   {
     const d = fixture('prov-missing', (i) => {
       i.contract_version = 'source-index/2.1.0';
     });
-    const res = run(d);
+    const res = await run(d);
     if (res.code !== 0 && codes(res).includes('provenance_required')) ok('2.1.0 缺 provenance 被拦下');
     else bad(`2.1.0 缺 provenance 未被拦下：${JSON.stringify(codes(res))}`);
   }
@@ -95,18 +141,13 @@ export function runSourceIndexEvals({ ok, bad }) {
       i.contract_version = 'source-index/2.1.0';
       i.sources[0].provenance = 'secondary';
     });
-    const res = run(d);
-    if (res.code === 0 && res.out?.valid === true) ok('2.1.0 带 provenance 通过');
-    else bad(`2.1.0 带 provenance 未通过：${JSON.stringify(codes(res))}`);
-  }
-  {
-    const d = fixture('prov-bad', (i) => {
-      i.contract_version = 'source-index/2.1.0';
-      i.sources[0].provenance = 'official';
-    });
-    const res = run(d);
-    if (res.code !== 0 && codes(res).includes('enum')) ok('provenance 只认四个取值');
-    else bad(`非法 provenance 未被拦下：${JSON.stringify(codes(res))}`);
+    const res = await run(d);
+    const warns = (res.out?.warnings || []).map((w) => w.code);
+    if (res.code === 0 && res.out?.valid === true && warns.includes('deprecated_provenance_enum')) {
+      ok('2.1.0 旧枚举 secondary 只读兼容通过并输出 deprecated_provenance_enum 告警');
+    } else {
+      bad(`2.1.0 只读兼容异常：code=${res.code} errors=${JSON.stringify(codes(res))} warnings=${JSON.stringify(warns)}`);
+    }
   }
 
   console.log('\n[坏样例 —— 每条闸门必须拦得住]');
@@ -145,7 +186,7 @@ export function runSourceIndexEvals({ ok, bad }) {
   for (const [label, mutate, expect] of cases) {
     badSamples += 1;
     const d = fixture(label.replace(/[^\w\u4e00-\u9fa5]+/g, '-'), mutate);
-    const res = run(d);
+    const res = await run(d);
     if (res.code !== 0 && codes(res).includes(expect)) ok(`${label} → ${expect}`);
     else bad(`${label} → 期望 ${expect}，实际 ${JSON.stringify(codes(res))} (exit ${res.code})`);
   }
@@ -154,14 +195,14 @@ export function runSourceIndexEvals({ ok, bad }) {
   {
     const d = fixture('struct', (i) => { delete i.sources; });
     structural += 1;
-    const res = run(d);
+    const res = await run(d);
     if (res.code !== 0 && codes(res).includes('required')) ok('缺 sources 被 schema 拦下，且不刷机械噪音');
     else bad(`缺 sources 未被正确拦下：${JSON.stringify(codes(res))}`);
   }
   {
     const d = fixture('badver', (i) => { i.contract_version = 'source-index/1.1.0'; });
     structural += 1;
-    const res = run(d);
+    const res = await run(d);
     if (res.code !== 0 && codes(res).includes('enum')) ok('旧版本号被 enum 拦下（不让半新半旧混跑）');
     else bad(`旧版本号未被拦下：${JSON.stringify(codes(res))}`);
   }
@@ -170,12 +211,12 @@ export function runSourceIndexEvals({ ok, bad }) {
   {
     const d = fixture('strict-files');
     rmSync(join(d, 'report.md'));
-    const loose = run(d);
+    const loose = await run(d);
     const looseWarns = (loose.out?.warnings || []).map((w) => w.code);
     if (loose.code === 0 && looseWarns.includes('origin_file_absent')) ok('默认模式下缺源文件仅给 origin_file_absent 警告');
     else bad(`默认模式下缺源文件行为异常：code=${loose.code} warnings=${JSON.stringify(looseWarns)}`);
 
-    const strict = run(d, ['--strict-files']);
+    const strict = await run(d, ['--strict-files']);
     if (strict.code !== 0 && codes(strict).includes('origin_file_absent')) ok('--strict-files 将缺源文件升级为 origin_file_absent 错误');
     else bad(`--strict-files 未把缺源文件升级为错误：code=${strict.code} errors=${JSON.stringify(codes(strict))}`);
   }

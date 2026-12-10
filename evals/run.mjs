@@ -15,6 +15,7 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runFactCheck } from '../scripts/api.mjs';
 import { computeIndexSha256 } from '../scripts/lib/json-hash.mjs';
 import { runSourceIndexEvals } from './source-index.mjs';
 import { runSourceIndexCliEvals } from './source-index-cli.mjs';
@@ -23,18 +24,15 @@ import { runV3UnifiedCliEvals } from './v3-unified-cli.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '..');
-const FACT_CHECK = join(ROOT, 'scripts', 'fact-check.mjs');
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 
 let failed = 0;
 let assertions = 0;
 const ok = (m) => { assertions += 1; console.log(`  ✓ ${m}`); };
 const bad = (m) => { failed += 1; assertions += 1; console.log(`  ✗ ${m}`); };
-const run = (args) => {
-  const r = spawnSync(process.execPath, [FACT_CHECK, ...args], { encoding: 'utf8' });
-  let parsed = null;
-  try { parsed = JSON.parse(r.stdout); } catch { /* 非 JSON 输出 */ }
-  return { code: r.status, out: parsed, stderr: r.stderr };
+const run = async (args) => {
+  const r = await runFactCheck(args);
+  return { code: r.status, out: r.json, stderr: r.stderr };
 };
 const codes = (r) => (r.out?.errors || []).map((e) => e.code);
 
@@ -73,16 +71,16 @@ tmp('source.md', SOURCE_MD);
 const cleanPath = tmp('clean.md', CLEAN_MD);
 const driftPath = tmp('drift.md', DRIFT_MD);
 
-// 规范 source-index/2.1.0（含 read_scope / gap_scope 与 canonical index_sha256）
+// 规范 source-index/3.0.0（含 read_scope / gap_scope 与 canonical index_sha256）
 const sourceIndex = {
-  contract_version: 'source-index/2.1.0',
+  contract_version: 'source-index/3.0.0',
   source_root: '.',
   index_sha256: null,
   sources: [{
     source_id: 'src-survey',
     origin: { path: 'source.md', sha256: sha(Buffer.from(SOURCE_MD)), bytes: Buffer.byteLength(SOURCE_MD) },
     kind: 'document',
-    provenance: 'primary',
+    provenance: 'source',
     role: '消费者调研原始记录',
     audit_layer: { mode: 'source_file', path: null, sha256: null, derived_from_sha256: null, snapshot_sha256: null, method: null, anchor_marks: null },
     coverage: { status: 'partial', read_scope: '仅正文', reason: '附录未纳入', impact_if_incomplete: '附录里的分渠道数据无法核对', counts: null },
@@ -94,10 +92,10 @@ sourceIndex.index_sha256 = computeIndexSha256(sourceIndex);
 const srcIdxPath = tmp('source-index.json', JSON.stringify(sourceIndex, null, 2));
 
 const driftSurfPath = join(dir, 'drift-surface.json');
-const driftSurf = run(['surface', driftPath, '--source-index', srcIdxPath, '--out', driftSurfPath]).out;
+const driftSurf = (await run(['surface', driftPath, '--source-index', srcIdxPath, '--out', driftSurfPath])).out;
 
 const cleanSurfPath = join(dir, 'clean-surface.json');
-const cleanSurf = run(['surface', cleanPath, '--source-index', srcIdxPath, '--out', cleanSurfPath]).out;
+const cleanSurf = (await run(['surface', cleanPath, '--source-index', srcIdxPath, '--out', cleanSurfPath])).out;
 
 const auditFor = (artifactPath, surfDoc, surfFilename, over = {}) => ({
   contract_version: 'fact-audit/1.1.0',
@@ -120,7 +118,7 @@ console.log('事实核查 · 回归');
 // ---------- 1. 核对地图不许漏 ----------
 console.log('\n[枚举：核对地图不许漏]');
 {
-  const r = run(['surface', driftPath]);
+  const r = await run(['surface', driftPath]);
   const surfaces = (r.out?.candidates || []).map((c) => c.surface);
   const mustCatch = ['120', '78', '2024', '1200', '12', '八成'];
   const missed = mustCatch.filter((s) => !surfaces.includes(s));
@@ -131,7 +129,7 @@ console.log('\n[枚举：核对地图不许漏]');
   if (ordinals.length === 0) ok('行首列表序号不算事实');
   else bad(`把列表序号当成了事实：${JSON.stringify(ordinals)}`);
 
-  const r2 = run(['surface', cleanPath]);
+  const r2 = await run(['surface', cleanPath]);
   const s2 = (r2.out?.candidates || []).map((c) => c.surface);
   const miss2 = ['120', '78', '65', '1020', '12'].filter((x) => !s2.includes(x));
   if (miss2.length === 0) ok('干净成品也抓全（120 / 78 / 65 / 1020 / 12）');
@@ -144,18 +142,18 @@ console.log('\n[交付门：必须拦得住]');
   const p = tmp('a-pending.json', JSON.stringify(auditFor(driftPath, driftSurf, 'drift-surface.json', {
     suspects: [{ id: 's1', surface: '占 78%', location: { line: 3 }, kind: 'miscalc', class: 'derived', verdict: 'pending' }],
   }), null, 2));
-  const r = run(['gate', p]);
+  const r = await run(['gate', p]);
   if (r.code !== 0 && codes(r).includes('pending_verdict')) ok('未裁定 → pending_verdict');
   else bad(`未裁定没拦住：${JSON.stringify(codes(r))}`);
 
-  const rDraft = run(['audit', p]);
+  const rDraft = await run(['audit', p]);
   if (rDraft.code === 0) ok('草稿模式（audit）允许未裁定（只有警告）');
   else bad(`草稿模式不该拦：${JSON.stringify(codes(rDraft))}`);
 
   const p2 = tmp('a-nonote.json', JSON.stringify(auditFor(driftPath, driftSurf, 'drift-surface.json', {
     suspects: [{ id: 's1', surface: '1200 台', location: { line: 5 }, kind: 'drifting', class: 'quoted', verdict: 'confirmed' }],
   }), null, 2));
-  const r2 = run(['gate', p2]);
+  const r2 = await run(['gate', p2]);
   if (r2.code !== 0 && codes(r2).includes('confirmed_without_note') && codes(r2).includes('confirmed_unresolved')) {
     ok('判为要改未写 note 且未修正 → confirmed_without_note + confirmed_unresolved');
   } else {
@@ -165,7 +163,7 @@ console.log('\n[交付门：必须拦得住]');
   const p3 = tmp('a-caveat.json', JSON.stringify(auditFor(driftPath, driftSurf, 'drift-surface.json', {
     suspects: [{ id: 's1', surface: '八成消费者', location: { line: 9 }, kind: 'unsourced', class: 'quoted', verdict: 'accepted_with_caveat', note: '待补来源', decided_by: 'agent' }],
   }), null, 2));
-  const r3 = run(['gate', p3]);
+  const r3 = await run(['gate', p3]);
   if (r3.code !== 0 && codes(r3).includes('caveat_not_human')) ok('机器替人接受带保留的事实 → caveat_not_human');
   else bad(`机器代替人接受没拦住：${JSON.stringify(codes(r3))}`);
 
@@ -185,8 +183,8 @@ console.log('\n[交付门：必须拦得住]');
       finding: '78/120=65%',
     }],
   }), null, 2));
-  const r4 = run(['gate', p4]);
-  if (r4.code === 0) ok('fact-audit/1.1.0 + source-index/2.1.0 全护栏通过 → gate 放行');
+  const r4 = await run(['gate', p4]);
+  if (r4.code === 0) ok('fact-audit/1.1.0 + source-index/3.0.0 全护栏通过 → gate 放行');
   else bad(`该放行却没放行：${JSON.stringify(codes(r4))} ${JSON.stringify(r4.out?.errors)}`);
 }
 
@@ -195,12 +193,12 @@ console.log('\n[一致性与盲区]');
 {
   const auditPath = tmp('a-stale.json', JSON.stringify(auditFor(cleanPath, cleanSurf, 'clean-surface.json', { suspects: [] }), null, 2));
   writeFileSync(cleanPath, CLEAN_MD + '\n改了一行。', 'utf8');
-  const r = run(['gate', auditPath]);
+  const r = await run(['gate', auditPath]);
   if (r.code !== 0 && codes(r).includes('artifact_changed')) ok('成品在核查之后被改过 → artifact_changed');
   else bad(`成品改动没被拦住：${JSON.stringify(codes(r))}`);
 
   const a2 = tmp('a-noblind.json', JSON.stringify(auditFor(driftPath, driftSurf, 'drift-surface.json', { suspects: [], blind_spots: [] }), null, 2));
-  const r2 = run(['gate', a2]);
+  const r2 = await run(['gate', a2]);
   if (r2.code !== 0 && codes(r2).includes('blind_spot_not_carried')) ok('来源索引的盲区没抄过来 → blind_spot_not_carried');
   else bad(`盲区丢失没被拦住：${JSON.stringify(codes(r2))}`);
 }
@@ -209,28 +207,42 @@ console.log('\n[续检接口]');
 {
   const datePath = tmp('date.md', '研究于2025年发布。\n');
   const dateSurfPath = join(dir, 'date-surface.json');
-  const map = run(['surface', datePath, '--source-index', srcIdxPath, '--out', dateSurfPath]);
+  const map = await run(['surface', datePath, '--source-index', srcIdxPath, '--out', dateSurfPath]);
   if (map.out?.candidates.find((c) => c.surface === '2025')?.class_hint === 'quoted') ok('事实年份归类为 quoted（不排除为非事实）');
   else bad('事实年份被误排除');
   for (const [field, code] of [['artifact', 'artifact_absent'], ['source_index', 'source_index_absent']]) {
     const document = auditFor(datePath, map.out, 'date-surface.json');
     document[field].path = 'missing-file';
-    const result = run(['gate', tmp(`missing-${field}.json`, JSON.stringify(document))]);
+    const result = await run(['gate', tmp(`missing-${field}.json`, JSON.stringify(document))]);
     if (result.code !== 0 && codes(result).includes(code)) ok(`${field} 缺失不能通过交付门`);
     else bad(`${field} 缺失被放过：${JSON.stringify(codes(result))}`);
   }
   const changedBlind = auditFor(datePath, map.out, 'date-surface.json');
   changedBlind.blind_spots[0].source_id = 'src-other';
   changedBlind.blind_spots[0].impact = '不同影响';
-  const result = run(['gate', tmp('changed-blind.json', JSON.stringify(changedBlind))]);
+  const result = await run(['gate', tmp('changed-blind.json', JSON.stringify(changedBlind))]);
   if (result.code !== 0 && codes(result).includes('blind_spot_not_carried')) ok('盲区来源身份与影响必须保留');
   else bad('相同范围掩盖了盲区来源变化');
 }
 
-runSourceIndexEvals({ ok, bad });
+await runSourceIndexEvals({ ok, bad });
 await runSourceIndexCliEvals({ ok, bad });
-runGuardrailEvals({ ok, bad });
+await runGuardrailEvals({ ok, bad });
 await runV3UnifiedCliEvals({ ok, bad });
+
+console.log('\n=== 信任根加固、ESM/CLI 同构与性质测试专项回归（hardening + api-parity + property） ===');
+{
+  const hr = spawnSync(
+    process.execPath,
+    ['--test', join(HERE, 'hardening.test.mjs'), join(HERE, 'api-parity.test.mjs'), join(HERE, 'property.test.mjs')],
+    { encoding: 'utf8' },
+  );
+  if (hr.status === 0) {
+    ok('evals/hardening.test.mjs、evals/api-parity.test.mjs 与 evals/property.test.mjs（Classes 1–5 零依赖性质测试）全部通过');
+  } else {
+    bad(`node:test 专项回归失败（exit ${hr.status}）：\n${hr.stdout}\n${hr.stderr}`);
+  }
+}
 
 rmSync(dir, { recursive: true, force: true });
 console.log(failed ? `\n${assertions} 条断言，${failed} 条失败` : `\n全部通过（${assertions} 条断言）`);

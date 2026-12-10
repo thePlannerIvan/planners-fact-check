@@ -6,13 +6,13 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cliFail, parseStrictArgs, strFlag } from './cli-args.mjs';
 import { verifyDerivedCheck } from './derived-calc.mjs';
-import { computeIndexSha256, isBlank, sha256FileStream } from './json-hash.mjs';
-import { validateSchema } from './schema-validate.mjs';
-import { isSkippedCoverage, validateSourceIndexDoc } from './source-index-core.mjs';
+import { computeIndexSha256, computeSurfaceSha256, isBlank, sha256FileStream } from './json-hash.mjs';
+import { loadSchemaCached, validateSchema } from './schema-validate.mjs';
+import { isSkippedCoverage, normalizeProvenance, validateSourceIndexDoc } from './source-index-core.mjs';
+import { NUMBER_RE } from './surface-core.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const FACT_AUDIT_SCHEMA_PATH = resolve(HERE, '..', '..', 'contracts', 'fact-audit.schema.json');
-const NUMBER_RE = /\d[\d,]*(?:\.\d+)?/g;
 
 export const AUDIT_HELP = `用法：
   node fact-check.mjs audit <fact-audit.json> [--surface <surface.json>] [--text]
@@ -23,14 +23,14 @@ export const AUDIT_HELP = `用法：
 export const GATE_HELP = `用法：
   node fact-check.mjs gate <fact-audit.json> [--surface <surface.json>] [--text]
 
-执行 fact-audit/1.1.0 交付硬门禁：连带全量校验来源台账、强制绑定预扫清单、逐条交待孤儿数字（含中文成数）、
-脚本复算全部 derived 算式、拦截未解 pending / confirmed / no_source 与 summary 引用。
+执行 fact-audit/1.1.0 交付硬门禁：连带全量校验来源台账、重算预扫清单规范哈希、逐条交待孤儿数字（含中文复合数字与成数）、
+脚本复算全部 derived 算式、拦截未解 pending / confirmed / no_source 与 unverified_summary / unread / excluded 引用。
 `;
 
 function numericTokens(text) {
   const out = new Set();
   for (const m of String(text || '').matchAll(NUMBER_RE)) {
-    out.add(m[0].replace(/,/g, ''));
+    out.add(m[0].replace(/,/g, '').replace(/^−/, '-'));
   }
   return out;
 }
@@ -62,13 +62,18 @@ async function checkSourceIndex(doc, auditDir, { gate }, err, warn) {
   }
 
   // 直接调用统一来源台账校验核心，拦截空来源、缺 provenance、缺盲区、脏哈希与非法 verified_analysis
-  const idxVal = await validateSourceIndexDoc(src, dirname(srcPath), { strictFiles: false, stamp: false });
+  const idxVal = await validateSourceIndexDoc(src, dirname(srcPath), { strictFiles: false, stamp: false, _absPath: srcPath });
+  for (const w of idxVal.warnings || []) {
+    if (w.code === 'deprecated_provenance_enum' || w.code === 'provenance_unregistered') {
+      warn(w.code, w.message);
+    }
+  }
   if (!idxVal.valid) {
     const detail = idxVal.errors.map((e) => `${e.code}: ${e.message}`).join('；');
     err('source_index_invalid', `来源台账校验未通过（${doc.source_index.path}）：${detail}`);
     return null;
   }
-  if (gate && src.contract_version !== 'source-index/2.1.0') {
+  if (gate && src.contract_version !== 'source-index/3.0.0' && src.contract_version !== 'source-index/2.1.0') {
     const missingProv = (src.sources || []).filter((s) => !isSkippedCoverage(s.coverage?.status) && isBlank(s.provenance));
     if (missingProv.length > 0) {
       err(
@@ -102,10 +107,10 @@ async function checkSourceIndex(doc, auditDir, { gate }, err, warn) {
 }
 
 function suspectMatchesOrphanSurface(suspectSurface, orphan) {
-  const normU = String(orphan.surface).replace(/,/g, '');
+  const normU = String(orphan.surface).replace(/,/g, '').replace(/^−/, '-');
   if (numericTokens(suspectSurface).has(normU)) return true;
   const compactU = normU.replace(/\s+/g, '');
-  if (compactU && /[^\d.,]/.test(compactU)) {
+  if (compactU && /[^\d.,-]/.test(compactU)) {
     const compactS = String(suspectSurface || '').replace(/\s+/g, '');
     if (compactS.includes(compactU)) return true;
   }
@@ -147,7 +152,7 @@ function reconcileOrphans(unmatchedList, suspects, err) {
   }
 }
 
-function checkSurface(doc, auditDir, { surfaceArg, gate, srcDoc }, err, warn) {
+function checkSurface(doc, auditDir, { surfaceArg, gate, srcDoc, cwd = process.cwd() }, err, warn) {
   const hasSurfaceField = Boolean(doc.surface && !isBlank(doc.surface.sha256));
   if (!hasSurfaceField) {
     err('surface_required', 'fact-audit/1.1.0 必须绑定预扫清单 surface.sha256');
@@ -155,7 +160,7 @@ function checkSurface(doc, auditDir, { surfaceArg, gate, srcDoc }, err, warn) {
 
   let surfPath = null;
   if (surfaceArg) {
-    surfPath = resolve(surfaceArg);
+    surfPath = resolve(cwd, surfaceArg);
     if (!existsSync(surfPath) || !statSync(surfPath).isFile()) {
       err('surface_absent', `找不到指定的预扫清单：${surfaceArg}`);
       return;
@@ -191,10 +196,22 @@ function checkSurface(doc, auditDir, { surfaceArg, gate, srcDoc }, err, warn) {
     err('surface_unreadable', `预扫清单读不了（${e.message}）：${surfPath}`);
     return;
   }
+  if (!surfDoc || typeof surfDoc !== 'object' || Array.isArray(surfDoc)) {
+    err('surface_unreadable', `预扫清单根节点必须是 JSON 对象：${surfPath}`);
+    return;
+  }
+  const actualSurfaceSha = computeSurfaceSha256(surfDoc);
+  const surfTampered = surfDoc.surface_sha256 !== actualSurfaceSha;
+  if (surfTampered) {
+    err(
+      'surface_sha256_mismatch',
+      `预扫清单内容与声明指纹不一致（疑似被篡改）：重算规范内容哈希为 ${actualSurfaceSha}，文件内声明 ${surfDoc.surface_sha256 ?? 'null'}`,
+    );
+  }
   if (!hasSurfaceField) {
     err('surface_required', '提供预扫清单时必须在 fact-audit.json 写入 surface.sha256');
-  } else if (surfDoc.surface_sha256 !== doc.surface.sha256) {
-    err('surface_sha256_mismatch', `surface.sha256（${doc.surface.sha256}）与磁盘预扫清单（${surfDoc.surface_sha256 ?? 'null'}）不一致`);
+  } else if (!surfTampered && actualSurfaceSha !== doc.surface.sha256) {
+    err('surface_sha256_mismatch', `surface.sha256（${doc.surface.sha256}）与磁盘预扫清单（${actualSurfaceSha}）不一致`);
   }
   if (surfDoc.artifact?.sha256 !== doc.artifact.sha256) {
     err('surface_artifact_mismatch', '预扫清单绑定的成品哈希与 fact-audit.artifact.sha256 不一致，需重新预扫');
@@ -239,8 +256,21 @@ function checkSuspects(doc, srcDoc, { gate }, err, warn) {
       const srcEntry = sourcesById.get(s.evidence.source_id);
       if (!srcEntry) {
         err('unknown_evidence_source', `${where} evidence.source_id 在来源索引中不存在：${s.evidence.source_id}`);
-      } else if (srcEntry.provenance === 'summary') {
-        err('summary_cited_as_evidence', `${where} 引用了 provenance=summary 的来源（${s.evidence.source_id}）作证据；summary 仅作线索不可作为结论依据`);
+      } else if (isSkippedCoverage(srcEntry.coverage?.status)) {
+        err(
+          'skipped_source_cited_as_evidence',
+          `${where} 引用了 coverage.status=${srcEntry.coverage.status} 的未读/已排除来源（${s.evidence.source_id}）作证据；未读或排除来源不可作为结论依据`,
+        );
+      } else {
+        const { value: effProv } = normalizeProvenance(srcEntry.provenance, {
+          isVerifiedAnalysis: srcEntry.audit_layer?.mode === 'verified_analysis',
+        });
+        if (effProv === 'unverified_summary') {
+          err(
+            'summary_cited_as_evidence',
+            `${where} 引用了 provenance=${srcEntry.provenance}（unverified_summary）的来源（${s.evidence.source_id}）作证据；无原件摘要仅作线索不可作为结论依据`,
+          );
+        }
       }
     }
 
@@ -293,7 +323,8 @@ function formatAuditResult(text, gate, doc, errors, warnings) {
   };
 }
 
-export async function runAuditOrGateCommand(argv, { gate = false } = {}) {
+export async function runAuditOrGateCommand(argv, { gate = false, cwd: rawCwd } = {}) {
+  const cwd = rawCwd ? resolve(rawCwd) : process.cwd();
   const parsed = parseStrictArgs(argv, {
     booleans: ['--text'],
     values: ['--surface'],
@@ -303,7 +334,7 @@ export async function runAuditOrGateCommand(argv, { gate = false } = {}) {
   if (!file) {
     cliFail(`用法：node fact-check.mjs ${gate ? 'gate' : 'audit'} <fact-audit.json> [--surface <surface.json>] [--text]`);
   }
-  const abs = resolve(file);
+  const abs = resolve(cwd, file);
   if (!existsSync(abs) || !statSync(abs).isFile()) {
     cliFail(`找不到文件：${abs}`);
   }
@@ -327,7 +358,7 @@ export async function runAuditOrGateCommand(argv, { gate = false } = {}) {
     return formatAuditResult(text, gate, doc, errors, warnings);
   }
 
-  validateSchema(doc, JSON.parse(readFileSync(FACT_AUDIT_SCHEMA_PATH, 'utf8')), err, '$');
+  validateSchema(doc, loadSchemaCached(FACT_AUDIT_SCHEMA_PATH), err, '$');
   if (errors.length) return formatAuditResult(text, gate, doc, errors, warnings);
 
   for (let i = 0; i < (doc.blind_spots || []).length; i += 1) {
@@ -340,7 +371,7 @@ export async function runAuditOrGateCommand(argv, { gate = false } = {}) {
   const auditDir = dirname(abs);
   await checkArtifact(doc, auditDir, gate, err, warn);
   const srcDoc = await checkSourceIndex(doc, auditDir, { gate }, err, warn);
-  checkSurface(doc, auditDir, { surfaceArg, gate, srcDoc }, err, warn);
+  checkSurface(doc, auditDir, { surfaceArg, gate, srcDoc, cwd }, err, warn);
   checkSuspects(doc, srcDoc, { gate }, err, warn);
 
   if (!gate) {

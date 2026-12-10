@@ -1,7 +1,39 @@
 /**
+ * ADR-0019 Sibling Sync Pair [schema-validator]:
+ *   - 00-system/planners-fact-check/scripts/lib/schema-validate.mjs
+ *   - 01-data-analysis/planners-quali-box/scripts/lib/schema.mjs
+ *   - 01-data-analysis/planners-quanti-box/scripts/lib/schema.mjs
+ * Cross-repo parity test: _maintenance/test_shared_primitives_parity.mjs
+ *
  * 共享 JSON Schema 子集校验器（供 source-index 与 fact-audit 共同使用）。
  * 唯一实现，避免两套 validateNode 各自演化产生漂移。
+ * 缓存已加载 Schema 与编译后正则，供进程内 ESM 重复调用复用。
  */
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
+const schemaCache = new Map();
+const patternCache = new Map();
+
+export function loadSchemaCached(schemaPath) {
+  const abs = resolve(schemaPath);
+  let cached = schemaCache.get(abs);
+  if (!cached) {
+    cached = JSON.parse(readFileSync(abs, 'utf8'));
+    schemaCache.set(abs, cached);
+  }
+  return cached;
+}
+
+function getCompiledPattern(pattern) {
+  let re = patternCache.get(pattern);
+  if (!re) {
+    re = new RegExp(pattern);
+    patternCache.set(pattern, re);
+  }
+  return re;
+}
+
 const typeOf = (v) => (v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v);
 
 // JSON Schema 的 integer 是 number 的子集；JS 里两者 typeof 都是 'number'，必须单独判
@@ -28,7 +60,7 @@ export function validateSchema(node, schema, onError, path = '$') {
     if (schema.minLength !== undefined && node.length < schema.minLength) {
       onError('minLength', `${path} 长度不足 ${schema.minLength}`);
     }
-    if (schema.pattern && !new RegExp(schema.pattern).test(node)) {
+    if (schema.pattern && !getCompiledPattern(schema.pattern).test(node)) {
       onError('pattern', `${path} 不匹配 ${schema.pattern}`);
     }
   }
