@@ -1,3 +1,10 @@
+/**
+ * ADR-0019 Sibling Sync Pair [json-hash]:
+ *   - 00-system/planners-fact-check/scripts/lib/json-hash.mjs
+ *   - 01-data-analysis/planners-quali-box/scripts/lib/json-hash.mjs
+ *   - 01-data-analysis/planners-quanti-box/scripts/lib/json-hash.mjs
+ * Cross-repo parity test: _maintenance/test_shared_primitives_parity.mjs
+ */
 import { createHash } from 'node:crypto';
 import { closeSync, createReadStream, openSync, readSync } from 'node:fs';
 import { extname } from 'node:path';
