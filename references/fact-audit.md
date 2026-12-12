@@ -26,7 +26,7 @@ node "<F>/scripts/fact-check.mjs" surface <成品> \
 - `artifact.sha256`：成品的标准原始字节 SHA-256（与全库下游工具口径一致）。
 - `surface_sha256`：当前预扫快照指纹，用于将核查结论绑定到当前成品版本。
 - `unmatched_in_sources[]`：在合法可读来源与`可继承的分析结果（verified_analysis）`结构化产物中均未出现过的带符号阿拉伯数字（保留前置负号拦截 `+15%` 写反 `-15%`，按标准三位千分位分组不粘连 `2024,2025`）与中文复合数字/成数（如 `八成`、`一成半`、`三亿五千万`、`一万五千`、`百分之八十`、`三倍`）。
-  - 合法数字池自动排除 `provenance: "unverified_summary"`（含 2.1.0 只读兼容 `summary`）、`unread`、`excluded` 来源，跳过 JSONL 中的哈希与技术 ID，按 UTF-16 精确偏移屏蔽 Markdown 围栏代码块、行内代码、ATX 标题序号与图片/链接目标路径（兼容 Emoji 代理对）。
+  - 合法数字池自动排除 `provenance: "unverified_summary"`（含 2.1.0 只读兼容 `summary`）、`unread`、`excluded` 来源（对跨项目 `verified_analysis` 递归核验上游台账真实血统与未读/排除状态），跳过 JSONL 中的哈希与技术 ID，按 UTF-16 精确偏移屏蔽 Markdown 多行代码块、行内代码、ATX 标题序号与图片/链接目标路径（兼容 Emoji 代理对）。
   - 对 `verified_analysis` 来源自动消费 `analysis-results.json`、`metrics-ledger.json`、`evidence-index.json` 并做小数/百分数、千分位/万亿及 1–2 位舍入等价归一。
   - 四位数事实年份（如 `2024`）默认归类为 `quoted` 须照来源核实，不排除为 `non_factual`。
 
@@ -60,7 +60,7 @@ node "<F>/scripts/fact-check.mjs" gate <fact-audit.json> [--surface <surface.jso
 ```
 
 - **发现真实错误时的收口（终态 1）**：存在 `confirmed` 或 `no_source` 项时，如实写清 `finding` 与 `note` 改稿指引（严禁为了通过 `gate` 将真实错误降级为 `correct` 或擅自标为 `accepted_with_caveat`），通过 `audit`（退出码 `0`）后即交回作者修稿，待改稿后重跑 `surface` 与续检。
-- **终审放行时的门禁（终态 2）**：`gate` 连带全量校验来源台账（`source-index/3.0.0`，只读兼容 `2.1.0`）并强制执行四条轻确定性护栏（ADR-0003），任一不通过即返回非零退出码：
+- **终审放行时的门禁（终态 2）**：`gate` 连带全量校验来源台账（`source-index/3.0.0`，只读兼容 `2.1.0`，含严格核验`修复溯源（Repaired Lineage）`脚本、日志与清洗工作文件摘要）并强制执行四重确定性门禁（见 [docs/adr/0001](../docs/adr/0001-unified-source-index-and-isolated-four-gate-audit.md)），任一不通过即返回非零退出码：
 1. **成品与预扫规范哈希强绑定**：校验 `artifact.sha256`（原始字节）、重算并比对 `surface.json` 的规范内容哈希 `surface_sha256`（拦截手工删空孤儿清单）、核验 `surface.artifact.sha256`、`surface.source_index.index_sha256` 与最新台账一致，且全部台账盲区已完整抄入 `fact-audit.json`。
 2. **孤儿数字全交待**：`unmatched_in_sources[]`（含负号数字与中文复合数字/成数）中无遗漏条目，且 `non_factual`/`planned` 有说明、`quoted/correct` 有合法 `evidence`。
 3. **衍生算式零放水脚本复算**：`derived` 缺 `check`、缺可解析 `reported`/`recomputed`、夹带非法 `tolerance`、复算值与 `recomputed` 不符、或 `reported`/`agrees`/`verdict` 矛盾均直接阻断。

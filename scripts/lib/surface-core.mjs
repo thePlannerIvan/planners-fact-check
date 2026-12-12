@@ -3,12 +3,12 @@
  *
  * 覆盖：
  * - 排除 provenance=unverified_summary（含只读兼容 2.1.0 summary）与 unread / excluded 来源；
- * - 消费 verified_analysis 结构化结果/指标/证据账本并做尺度与 1–2 位舍入等价归一；
+ * - 消费 verified_analysis 结构化结果/指标/证据产物并做尺度与 1–2 位舍入等价归一；
  * - 消费 JSONL 规范化语料/表时跳过技术哈希与 ID 字段；
- * - 扫描 Markdown 成品时跳过围栏代码块、行内代码、ATX 标题序号与图片/链接目标路径；
+ * - 扫描 Markdown 成品时跳过多行代码块、行内代码、ATX 标题序号与图片/链接目标路径；
  * - 将中文复合数字与成数纳入孤儿数字待交待清单。
  */
-import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, extname, resolve } from 'node:path';
 import { cliFail, parseStrictArgs, strFlag } from './cli-args.mjs';
 import {
@@ -354,17 +354,138 @@ function collectVerifiedAnalysisArtifact(absPath, pools) {
   return true;
 }
 
+function normalizeUpstreamIndexRef(ref) {
+  if (!ref) return null;
+  if (typeof ref === 'string') return { path: ref, index_sha256: null };
+  if (typeof ref === 'object' && !Array.isArray(ref) && typeof ref.path === 'string') {
+    return { path: ref.path, index_sha256: ref.index_sha256 ?? null };
+  }
+  return null;
+}
+
+function inspectVerifiedAnalysisUpstream(rootDoc, rootIdxAbs, rootSource, warnings) {
+  const MAX_DEPTH = 16;
+  const upProvs = [];
+  let hasSkippedUp = false;
+  let hasUnavailableUp = false;
+  const activeNodes = new Set([`${resolve(rootIdxAbs)}#${rootSource.source_id}`]);
+  const visitedNodes = new Set();
+
+  function recordCachedProvenances(al) {
+    if (!Array.isArray(al?.upstream_provenance)) return;
+    for (const p of al.upstream_provenance) {
+      const { value: np } = normalizeProvenance(p);
+      if (np) upProvs.push(np);
+      else hasUnavailableUp = true;
+    }
+  }
+
+  function walkNode(curDoc, curIdxAbs, vaSource, depth, ancestors) {
+    if (depth > MAX_DEPTH) {
+      hasUnavailableUp = true;
+      return;
+    }
+    const al = vaSource.audit_layer;
+    recordCachedProvenances(al);
+    const derivedIds = Array.isArray(al?.derived_from_sources) ? al.derived_from_sources : [];
+    const upRef = normalizeUpstreamIndexRef(al?.upstream_source_index);
+
+    let targetDoc = curDoc;
+    let targetIdxAbs = resolve(curIdxAbs);
+    let nextAncestors = ancestors;
+    const isCrossLedger = Boolean(upRef);
+
+    if (upRef) {
+      const absUp = resolve(dirname(curIdxAbs), upRef.path);
+      if (ancestors.has(absUp) || !existsSync(absUp) || !statSync(absUp).isFile()) {
+        hasUnavailableUp = true;
+        return;
+      }
+      try {
+        const parsed = JSON.parse(readFileSync(absUp, 'utf8'));
+        if (!parsed || !Array.isArray(parsed.sources)) {
+          hasUnavailableUp = true;
+          return;
+        }
+        targetDoc = parsed;
+        targetIdxAbs = absUp;
+        nextAncestors = new Set(ancestors);
+        nextAncestors.add(absUp);
+      } catch {
+        hasUnavailableUp = true;
+        return;
+      }
+    }
+
+    const targetById = new Map((targetDoc.sources || []).map((item) => [item.source_id, item]));
+    for (const upId of derivedIds) {
+      const nodeKey = `${targetIdxAbs}#${upId}`;
+      if (activeNodes.has(nodeKey)) {
+        hasUnavailableUp = true;
+        continue;
+      }
+      if (visitedNodes.has(nodeKey)) continue;
+
+      const upSrc = targetById.get(upId);
+      if (!upSrc) {
+        hasUnavailableUp = true;
+        continue;
+      }
+      const upStatus = upSrc.coverage?.status;
+      if (upStatus === 'unread' || upStatus === 'excluded') {
+        hasSkippedUp = true;
+        continue;
+      }
+      const upIsVa = upSrc.audit_layer?.mode === 'verified_analysis';
+      const { value: np, deprecated } = normalizeProvenance(upSrc.provenance, {
+        isVerifiedAnalysis: upIsVa,
+      });
+      if (deprecated && warnings) {
+        warnings.push({
+          code: 'deprecated_provenance_enum',
+          message: `${upSrc.source_id} 使用了已弃用的 ${targetDoc.contract_version ?? 'legacy'} provenance=${JSON.stringify(upSrc.provenance)}，已按血统语义只读映射为 ${np}；请迁移至 source-index/3.0.0`,
+        });
+      }
+      if (np) upProvs.push(np);
+      else hasUnavailableUp = true;
+
+      if (upIsVa) {
+        activeNodes.add(nodeKey);
+        try {
+          walkNode(targetDoc, targetIdxAbs, upSrc, depth + 1, nextAncestors);
+        } finally {
+          activeNodes.delete(nodeKey);
+        }
+      }
+      visitedNodes.add(nodeKey);
+    }
+  }
+
+  walkNode(rootDoc, resolve(rootIdxAbs), rootSource, 0, new Set([resolve(rootIdxAbs)]));
+
+  if (hasUnavailableUp) {
+    return { eligible: false, reason: 'verified_analysis_upstream_unavailable' };
+  }
+  if (hasSkippedUp) {
+    return { eligible: false, reason: 'verified_analysis_skipped_upstream' };
+  }
+  if (upProvs.length > 0 && computeProvenanceCeiling(upProvs) === 'unverified_summary') {
+    return { eligible: false, reason: 'unverified_summary_provenance' };
+  }
+  return { eligible: true, reason: null };
+}
+
 function collectSourceNumbers(sourceIndexPath, cwd = process.cwd()) {
   const absIdx = resolve(cwd, sourceIndexPath);
-  if (!existsSync(absIdx)) cliFail(`找不到来源索引：${absIdx}`);
+  if (!existsSync(absIdx)) cliFail(`找不到来源台账：${absIdx}`);
   let srcDoc;
   try {
     srcDoc = JSON.parse(readFileSync(absIdx, 'utf8'));
   } catch (e) {
-    cliFail(`来源索引不是合法 JSON：${e.message}`);
+    cliFail(`来源台账不是合法 JSON：${e.message}`);
   }
   if (!srcDoc || !Array.isArray(srcDoc.sources)) {
-    cliFail(`来源索引缺少 sources 数组：${absIdx}`);
+    cliFail(`来源台账缺少 sources 数组：${absIdx}`);
   }
 
   const indexDir = dirname(absIdx);
@@ -376,7 +497,6 @@ function collectSourceNumbers(sourceIndexPath, cwd = process.cwd()) {
   const readableSources = [];
   const skippedSources = [];
   const warnings = [];
-  const sourcesById = new Map(srcDoc.sources.map((s) => [s.source_id, s]));
 
   for (const s of srcDoc.sources) {
     const status = s.coverage?.status;
@@ -400,31 +520,10 @@ function collectSourceNumbers(sourceIndexPath, cwd = process.cwd()) {
     }
 
     if (mode === 'verified_analysis') {
-      // 防御纵深：若上游快照或同台账上游包含 unverified_summary / unread / excluded，亦拒绝纳入合法数字池
-      const upProvs = [];
-      let hasSkippedUp = false;
-      if (Array.isArray(s.audit_layer?.upstream_provenance)) {
-        for (const p of s.audit_layer.upstream_provenance) {
-          const { value: np } = normalizeProvenance(p);
-          if (np) upProvs.push(np);
-        }
-      }
-      if (!s.audit_layer?.upstream_source_index && Array.isArray(s.audit_layer?.derived_from_sources)) {
-        for (const upId of s.audit_layer.derived_from_sources) {
-          const upSrc = sourcesById.get(upId);
-          if (!upSrc) continue;
-          if (upSrc.coverage?.status === 'unread' || upSrc.coverage?.status === 'excluded') {
-            hasSkippedUp = true;
-            break;
-          }
-          const { value: np } = normalizeProvenance(upSrc.provenance, {
-            isVerifiedAnalysis: upSrc.audit_layer?.mode === 'verified_analysis',
-          });
-          if (np) upProvs.push(np);
-        }
-      }
-      if (hasSkippedUp || (upProvs.length > 0 && computeProvenanceCeiling(upProvs) === 'unverified_summary')) {
-        skippedSources.push({ source_id: s.source_id, reason: 'unverified_summary_provenance' });
+      // 防御纵深：无论可选 upstream_provenance 是否填写或陈旧缓存，均递归核验同台账及跨项目上游台账的真实血统与未读/排除状态
+      const upCheck = inspectVerifiedAnalysisUpstream(srcDoc, absIdx, s, warnings);
+      if (!upCheck.eligible) {
+        skippedSources.push({ source_id: s.source_id, reason: upCheck.reason });
         continue;
       }
 
@@ -794,6 +893,7 @@ export async function runSurfaceCommand(argv, options = {}) {
   }
   if (outPath) {
     const absOut = resolve(cwd, outPath);
+    mkdirSync(dirname(absOut), { recursive: true });
     writeFileSync(absOut, JSON.stringify(report, null, 2) + '\n', 'utf8');
     if (text) linesOut.push(`已写入 ${absOut}`);
   }

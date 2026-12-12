@@ -519,10 +519,12 @@ test('Class 5: ESM API (scripts/api.mjs) vs CLI subprocess (scripts/fact-check.m
   const payloadGen = gen.record({
     scenario: gen.constantFrom(
       'register_valid_source',
+      'register_repaired_and_preserve',
       'register_invalid_legacy_provenance',
       'register_missing_role',
       'register_unread_valid',
       'surface_scan',
+      'surface_nested_out',
       'unknown_flag',
     ),
     sourceIdSuffix: gen.string({ minLength: 2, maxLength: 8, alphabet: 'abcdefghijklmnopqrstuvwxyz0123456789' }),
@@ -541,6 +543,11 @@ test('Class 5: ESM API (scripts/api.mjs) vs CLI subprocess (scripts/fact-check.m
     const setupPair = (dir) => {
       const rawFile = path.join(dir, 'doc.md');
       fs.writeFileSync(rawFile, `# 数据\n样本规模 ${numVal} 条，增长 12%。\n`, 'utf8');
+      fs.writeFileSync(path.join(dir, 'dirty.csv'), `id,val\n1,${numVal}\nid,val\n2,12\n`, 'utf8');
+      fs.writeFileSync(path.join(dir, 'clean.csv'), `id,val\n1,${numVal}\n2,12\n`, 'utf8');
+      fs.writeFileSync(path.join(dir, 'repair.py'), 'print("ok")\n', 'utf8');
+      fs.writeFileSync(path.join(dir, 'repair-log.md'), `# Repair\n- fixed ${numVal}\n`, 'utf8');
+      fs.writeFileSync(path.join(dir, 'norm.jsonl'), `{"record_id":"1","val":${numVal}}\n`, 'utf8');
       return { rawFile, idxPath: path.join(dir, 'source-index.json') };
     };
     const eSetup = setupPair(esmDir);
@@ -559,6 +566,22 @@ test('Class 5: ESM API (scripts/api.mjs) vs CLI subprocess (scripts/fact-check.m
       }
       if (scenario === 'register_unread_valid') {
         return ['ledger', 'register', s.idxPath, '--id', sid, '--path', 'missing.pdf', '--kind', 'document', '--coverage', 'unread', '--reason', '未获取', '--impact', '缺附录数据', '--stamp'];
+      }
+      if (scenario === 'register_repaired_and_preserve') {
+        return [
+          'ledger', 'register', s.idxPath, '--id', sid, '--path', 'dirty.csv', '--kind', 'workbook',
+          '--provenance', 'source', '--role', '修复表', '--mode', 'normalized_table', '--audit-path', 'norm.jsonl',
+          '--audit-method', `quanti-normalize | repaired_from: fix-${numVal}`,
+          '--analysis-artifacts', JSON.stringify([
+            { role: 'repaired_working_file', path: 'clean.csv' },
+            { role: 'repair_script', path: 'repair.py' },
+            { role: 'repair_log', path: 'repair-log.md' },
+          ]),
+          '--stamp', '--strict-files',
+        ];
+      }
+      if (scenario === 'surface_nested_out') {
+        return ['surface', eSetup.rawFile, '--out', path.join('sub', `out-${sourceIdSuffix}`, 'surface.json')];
       }
       if (scenario === 'surface_scan') {
         // Read-only scan on identical canonical file path so artifact.path & surface_sha256 match byte-for-byte

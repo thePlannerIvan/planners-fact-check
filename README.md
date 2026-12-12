@@ -30,7 +30,7 @@
   → 1. 登记来源台账：分离已读范围与未读缺口，标清来源等级，承接分析箱 verified_analysis 并继承未读盲区
   → 2. 生成预扫结果：排除二次摘要与格式噪声，把原始资料里搜不到的中英文“孤儿数字”统统揪出来
   → 3. 独立核查员回源对质：不带作者脑补推理，逐条摊开分子分母与原话语境核对，产出事实核查报告
-  → 4. 交付门禁拦错：连带校验来源台账本身，发现未修确认错误、无来源数字或引用二次摘要立即阻断放行
+  → 4. 交付门禁拦错：连带校验来源台账与修复溯源产物，发现未修确认错误、无来源数字或引用二次摘要立即阻断放行
 ```
 
 - **不自欺欺人**：核查必须在干净独立的上下文完成，不让写稿时的预设结论污染判断。
@@ -101,9 +101,11 @@ node scripts/fact-check.mjs surface deliverable.md --source-index work/source-in
 # 3. 由独立核查上下文产出事实核查报告 work/fact-audit.json（fact-audit/1.1.0）
 node scripts/fact-check.mjs audit work/fact-audit.json --surface work/surface.json
 
-# 4. 交付门禁（连带校验来源台账、重算预扫规范哈希、孤儿数字交待、无放水 derived 算式复算与零未解错误）
+# 4. 交付门禁（连带校验来源台账与修复溯源产物、重算预扫规范哈希、孤儿数字交待、无放水 derived 算式复算与零未解错误）
 node scripts/fact-check.mjs gate work/fact-audit.json --surface work/surface.json
 ```
+
+同盘协同模块（如 `planners-quali-box` / `planners-quanti-box`）也可直接通过进程内薄 ESM 接口 `scripts/api.mjs` 调用（`runFactCheck` / `runLedger` / `runSurface` / `runAudit` / `runGate`），行为、退出码与输出同 CLI 子进程 100% 等价，消除重复冷启动开销。
 
 ### 目录结构
 
@@ -114,16 +116,19 @@ planners-fact-check/
 ├── contracts/
 │   ├── source-index.schema.json        # source-index/3.0.0 契约（只读兼容 2.1.0 / 2.0.0）
 │   └── fact-audit.schema.json          # fact-audit/1.1.0 契约
+├── docs/
+│   └── adr/                            # 自包含架构决策记录（0001..0003）
 ├── references/
-│   ├── source-ledger.md                # 分支 A：来源台账规程
+│   ├── source-ledger.md                # 分支 A：来源台账与修复溯源规程
 │   ├── fact-audit.md                   # 分支 B：独立核查与交付门禁规程
-│   └── architecture.md                 # 模块边界、接口接缝与工程不变量
+│   └── architecture.md                 # 模块职责、外部接缝与工程不变量
 ├── scripts/
 │   ├── fact-check.mjs                  # 唯一主入口 CLI（ledger / surface / audit / gate）
+│   ├── api.mjs                         # 进程内薄 ESM 编程接口（与 CLI 100% 语义同构）
 │   └── lib/
 │       ├── cli-args.mjs                # 严格参数解析器（显式布尔表 + 未知参数拒收）
-│       ├── source-index-core.mjs       # 来源台账、盲区与 verified_analysis 核心
-│       ├── surface-core.mjs            # 预扫结果、噪声屏蔽与结构化数值池核心
+│       ├── source-index-core.mjs       # 来源台账、修复溯源、盲区与 verified_analysis 核心
+│       ├── surface-core.mjs            # 预扫结果、噪声屏蔽与跨台账结构化数值池核心
 │       ├── audit-core.mjs              # 核查校验与交付门禁核心
 │       ├── derived-calc.mjs            # 无 eval 衍生算式复算器
 │       ├── json-hash.mjs               # 规范化 JSON、流式 SHA-256 与 8KB 二进制探针
@@ -135,7 +140,10 @@ planners-fact-check/
     ├── source-index-cli.mjs            # 来源台账 CLI 与并发锁回归
     ├── guardrails.mjs                  # 门禁校验回归
     ├── v3-unified-cli.mjs              # 统一 CLI 与 verified_analysis 回归
-    └── hardening.test.mjs              # 信任根加固与 source-index/3.0.0 专项回归
+    ├── hardening.test.mjs              # 信任根加固、修复溯源与 source-index/3.0.0 专项回归
+    ├── api-parity.test.mjs             # 进程内 ESM 接口与 CLI 子进程等价性回归
+    ├── property.test.mjs               # 随机载荷性质测试套件
+    └── prop-engine.mjs                 # 零依赖确定性随机种子与最小反例收缩引擎
 ```
 
 ### 回归测试
@@ -158,8 +166,8 @@ node evals/run.mjs
 
 - [Planners Quali Box](https://github.com/thePlannerIvan/planners-quali-box) —— 访谈、评论与文本语料的定性研究
 - [Planners Quanti Box](https://github.com/thePlannerIvan/planners-quanti-box) —— 结构化表格与经营数据的定量决策分析
-- [Planners Proposal](https://github.com/thePlannerIvan/planners-proposal) —— 商业提案策略共创与 Storyline 工作台
-- [Planners Bypage](https://github.com/thePlannerIvan/planners-bypage) —— 逐页 PPT 文案、配图与核查工作台
+- [Planners Proposal](https://github.com/thePlannerIvan/planners-proposal) —— 商业提案策略共创与提案主线（Storyline）领域协议
+- [Planners Bypage](https://github.com/thePlannerIvan/planners-bypage) —— 逐页 PPT 正文展开、内容示意图与事实核查门禁
 - [Planners Board](https://github.com/thePlannerIvan/planners-board) —— SVG / PPTX 制作与看图返修工作台
 
 ## English Summary

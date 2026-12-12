@@ -237,7 +237,7 @@
                   "null"
                 ],
                 "minItems": 1,
-                "description": "mode=verified_analysis 必填：分析箱产出的结构化账本清单（相对本文件目录路径或含 sha256/role 的对象）",
+                "description": "mode=verified_analysis 必填（分析箱产出的结构化分析产物清单）；mode=normalized_corpus / normalized_table 可选（修复溯源产物清单：repaired_working_file / repair_script / repair_log，相对本文件目录路径或含 sha256/role 的对象）",
                 "items": {
                   "type": [
                     "string",
@@ -420,7 +420,7 @@
                   "type": "integer",
                   "minimum": 0
                 },
-                "description": "账目计数：如 {logical_records:412, rows:1200}"
+                "description": "记录计数：如 {logical_records:412, rows:1200}"
               }
             }
           },

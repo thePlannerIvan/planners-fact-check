@@ -50,19 +50,19 @@ async function checkArtifact(doc, auditDir, gate, err, warn) {
 async function checkSourceIndex(doc, auditDir, { gate }, err, warn) {
   const srcPath = resolve(auditDir, doc.source_index.path);
   if (!existsSync(srcPath) || !statSync(srcPath).isFile()) {
-    (gate ? err : warn)('source_index_absent', `来源索引不在磁盘上：${doc.source_index.path}`);
+    (gate ? err : warn)('source_index_absent', `来源台账不在磁盘上：${doc.source_index.path}`);
     return null;
   }
   let src;
   try {
     src = JSON.parse(readFileSync(srcPath, 'utf8'));
   } catch (e) {
-    (gate ? err : warn)('source_index_unreadable', `来源索引读不了（${e.message}）：${doc.source_index.path}`);
+    (gate ? err : warn)('source_index_unreadable', `来源台账读不了（${e.message}）：${doc.source_index.path}`);
     return null;
   }
 
-  // 直接调用统一来源台账校验核心，拦截空来源、缺 provenance、缺盲区、脏哈希与非法 verified_analysis
-  const idxVal = await validateSourceIndexDoc(src, dirname(srcPath), { strictFiles: false, stamp: false, _absPath: srcPath });
+  // 直接调用统一来源台账校验核心，拦截空来源、缺 provenance、缺盲区、脏哈希、修复溯源产物失真与非法 verified_analysis
+  const idxVal = await validateSourceIndexDoc(src, dirname(srcPath), { strictFiles: gate, stamp: false, _absPath: srcPath });
   for (const w of idxVal.warnings || []) {
     if (w.code === 'deprecated_provenance_enum' || w.code === 'provenance_unregistered') {
       warn(w.code, w.message);
@@ -89,9 +89,9 @@ async function checkSourceIndex(doc, auditDir, { gate }, err, warn) {
   }
   if (doc.source_index.index_sha256) {
     if (src.index_sha256 !== doc.source_index.index_sha256) {
-      err('source_index_changed', '来源索引版本已变化，需要续检');
+      err('source_index_changed', '来源台账版本已变化，需要续检');
     } else if (computeIndexSha256(src) !== src.index_sha256) {
-      err('source_index_changed', '来源索引内容已改动但未重新盖章，需要重新盖章并续检');
+      err('source_index_changed', '来源台账内容已改动但未重新盖章，需要重新盖章并续检');
     }
   }
   const identity = (b) => JSON.stringify([b.source_id ?? null, b.gap_scope ?? b.scope, b.reason, b.impact]);
@@ -100,7 +100,7 @@ async function checkSourceIndex(doc, auditDir, { gate }, err, warn) {
   for (const key of expected) {
     if (!got.has(key)) {
       const [, scope] = JSON.parse(key);
-      err('blind_spot_not_carried', `来源索引里的盲区没有抄进本次核查：${scope} —— 下游会把它当全量`);
+      err('blind_spot_not_carried', `来源台账里的盲区没有抄进本次核查：${scope} —— 下游会把它当全量`);
     }
   }
   return src;
@@ -226,7 +226,7 @@ function checkSurface(doc, auditDir, { surfaceArg, gate, srcDoc, cwd = process.c
   ) {
     err(
       'surface_source_index_mismatch',
-      `预扫清单绑定的来源索引哈希（${surfIndexSha ?? 'null'}）与当前来源台账（${diskIndexSha ?? auditIndexSha ?? 'null'}）不一致，需基于最新 source-index.json 重新预扫`,
+      `预扫清单绑定的来源台账哈希（${surfIndexSha ?? 'null'}）与当前来源台账（${diskIndexSha ?? auditIndexSha ?? 'null'}）不一致，需基于最新 source-index.json 重新预扫`,
     );
   }
   if (
@@ -255,7 +255,7 @@ function checkSuspects(doc, srcDoc, { gate }, err, warn) {
     if (s.evidence?.source_id && sourcesById) {
       const srcEntry = sourcesById.get(s.evidence.source_id);
       if (!srcEntry) {
-        err('unknown_evidence_source', `${where} evidence.source_id 在来源索引中不存在：${s.evidence.source_id}`);
+        err('unknown_evidence_source', `${where} evidence.source_id 在来源台账中不存在：${s.evidence.source_id}`);
       } else if (isSkippedCoverage(srcEntry.coverage?.status)) {
         err(
           'skipped_source_cited_as_evidence',
@@ -354,7 +354,7 @@ export async function runAuditOrGateCommand(argv, { gate = false, cwd: rawCwd } 
   const warn = (code, message) => warnings.push({ code, message });
 
   if (doc && typeof doc === 'object' && doc.contract_version === 'fact-audit/1.0.0') {
-    err('retired_fact_audit_contract', 'fact-audit/1.0.0 已彻底退役，禁止降级绕过四条护栏；请使用 fact-audit/1.1.0');
+    err('retired_fact_audit_contract', 'fact-audit/1.0.0 已彻底退役，禁止降级绕过四重确定性门禁；请使用 fact-audit/1.1.0');
     return formatAuditResult(text, gate, doc, errors, warnings);
   }
 

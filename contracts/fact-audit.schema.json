@@ -14,7 +14,7 @@
   "properties": {
     "contract_version": {
       "const": "fact-audit/1.1.0",
-      "description": "唯一有效契约版本为 fact-audit/1.1.0（fact-audit/1.0.0 已彻底退役，禁止降级绕过四条护栏）。"
+      "description": "唯一有效契约版本为 fact-audit/1.1.0（fact-audit/1.0.0 已彻底退役，禁止降级绕过四重确定性门禁）。"
     },
     "artifact": {
       "type": "object",
@@ -82,7 +82,7 @@
       "required": [
         "path"
       ],
-      "description": "这次核查依据的来源索引（source-index/3.0.0，只读兼容 2.1.0 / 2.0.0）",
+      "description": "这次核查依据的来源台账（source-index/3.0.0，只读兼容 2.1.0 / 2.0.0）",
       "properties": {
         "path": {
           "type": "string",
@@ -94,7 +94,7 @@
             "null"
           ],
           "pattern": "^[a-f0-9]{64}$",
-          "description": "**索引文件自身**的 index_sha256（即 source-index 里那个字段的原值），不是被引用来源的哈希；1.1.0 在 gate 门禁下必填非空。"
+          "description": "**台账文件自身**的 index_sha256（即 source-index 里那个字段的原值），不是被引用来源的哈希；1.1.0 在 gate 门禁下必填非空。"
         },
         "read_at": {
           "type": [
@@ -120,7 +120,7 @@
     },
     "blind_spots": {
       "type": "array",
-      "description": "从来源索引完整抄过来的盲区（统一使用 gap_scope，兼容历史 scope）。**没读到的部分必须出现在这里**，否则下游会把它当全量",
+      "description": "从来源台账完整抄过来的盲区（统一使用 gap_scope，兼容历史 scope）。**没读到的部分必须出现在这里**，否则下游会把它当全量",
       "items": {
         "type": "object",
         "additionalProperties": false,

@@ -58,7 +58,7 @@ export async function runSourceIndexEvals({ ok, bad }) {
     return dir;
   }
 
-  console.log('\n=== 来源索引校验器 · 回归 ===');
+  console.log('\n=== 来源台账校验器 · 回归 ===');
   console.log('\n[好样例]');
   {
     const d = fixture('good');
@@ -150,7 +150,7 @@ export async function runSourceIndexEvals({ ok, bad }) {
     }
   }
 
-  console.log('\n[坏样例 —— 每条闸门必须拦得住]');
+  console.log('\n[坏样例 —— 每条门禁必须拦得住]');
   const cases = [
     ['sampled 不写 coverage.scope', (i) => { i.sources[0].coverage = { status: 'sampled', scope: null, reason: '抽样', impact_if_incomplete: '可能漏页', counts: null }; }, 'coverage_scope_required'],
     ['partial 缺 blind_spots 条目', (i) => { i.sources[0].coverage = { status: 'partial', scope: '只读了前 3 页', reason: null, impact_if_incomplete: '结论可能不完整', counts: null }; }, 'blind_spot_missing'],
@@ -158,8 +158,8 @@ export async function runSourceIndexEvals({ ok, bad }) {
       i.sources[0].audit_layer.derived_from_sha256 = null;
       i.sources[0].audit_layer.snapshot_sha256 = null;
     }, 'audit_layer_unbound'],
-    ['审计副本没绑原文件哈希', (i) => { i.sources[0].audit_layer.derived_from_sha256 = 'a'.repeat(64); }, 'audit_companion_source_hash'],
-    ['审计副本只填 snapshot_sha256 绕过原文件绑定', (i) => {
+    ['核查底稿没绑原文件哈希', (i) => { i.sources[0].audit_layer.derived_from_sha256 = 'a'.repeat(64); }, 'audit_companion_source_hash'],
+    ['核查底稿只填 snapshot_sha256 绕过原文件绑定', (i) => {
       i.sources[0].audit_layer.derived_from_sha256 = null;
       i.sources[0].audit_layer.snapshot_sha256 = i.sources[0].origin.sha256;
     }, 'audit_companion_source_hash'],
@@ -191,7 +191,7 @@ export async function runSourceIndexEvals({ ok, bad }) {
     else bad(`${label} → 期望 ${expect}，实际 ${JSON.stringify(codes(res))} (exit ${res.code})`);
   }
 
-  console.log('\n[结构闸门]');
+  console.log('\n[结构门禁]');
   {
     const d = fixture('struct', (i) => { delete i.sources; });
     structural += 1;

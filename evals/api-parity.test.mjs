@@ -303,6 +303,45 @@ test('ESM API and CLI subprocess produce 100% identical status, stdout, stderr, 
     await assertParity('downstream validate', [
       'ledger', 'validate', '<DIR>/downstream/source-index.json', '--strict-files',
     ]);
+
+    // 12. Repaired lineage register / update preservation / strict-files tamper / nested surface --out parity
+    for (const baseDir of [cliDir, esmDir]) {
+      mkdirSync(join(baseDir, 'work'), { recursive: true });
+      writeFileSync(join(baseDir, 'raw', 'dirty.csv'), 'id,v\n1,88\nid,v\n2,66\n', 'utf8');
+      writeFileSync(join(baseDir, 'work', 'clean.csv'), 'id,v\n1,88\n2,66\n', 'utf8');
+      writeFileSync(join(baseDir, 'work', 'repair.py'), 'print("clean")\n', 'utf8');
+      writeFileSync(join(baseDir, 'work', 'repair-log.md'), '# Log\n- removed dup header\n', 'utf8');
+      writeFileSync(join(baseDir, 'norm.jsonl'), '{"record_id":"1","v":88}\n{"record_id":"2","v":66}\n', 'utf8');
+    }
+    const repArts = JSON.stringify([
+      { role: 'repaired_working_file', path: 'work/clean.csv' },
+      { role: 'repair_script', path: 'work/repair.py' },
+      { role: 'repair_log', path: 'work/repair-log.md' },
+    ]);
+    await assertParity('repaired lineage register', [
+      'ledger', 'register', '<DIR>/source-index.json',
+      '--id', 'src-rep', '--path', 'dirty.csv', '--kind', 'corpus',
+      '--role', '清洗语料', '--provenance', 'source',
+      '--mode', 'normalized_corpus', '--audit-path', 'norm.jsonl',
+      '--audit-method', 'quali-ingest/1.0 | repaired_from: 去重表头',
+      '--analysis-artifacts', repArts, '--stamp', '--strict-files',
+    ]);
+    await assertParity('repaired lineage update notes preserves artifacts', [
+      'ledger', 'register', '<DIR>/source-index.json',
+      '--id', 'src-rep', '--path', 'dirty.csv', '--kind', 'corpus',
+      '--role', '清洗语料（更新备注）', '--provenance', 'source',
+      '--notes', '保留修复产物', '--stamp', '--strict-files',
+    ]);
+    await assertParity(
+      'surface --out nested missing parent dir',
+      ['surface', 'deliverable.md', '--source-index', 'source-index.json', '--out', 'nested-out/a/b/surface.json'],
+      { useCwd: true, esmFn: runSurface, esmArgv: ['deliverable.md', '--source-index', 'source-index.json', '--out', 'nested-out/a/b/surface.json'], ignoreSurfaceSha: true },
+    );
+    writeFileSync(join(cliDir, 'work', 'repair-log.md'), '# Log\n- tampered\n', 'utf8');
+    writeFileSync(join(esmDir, 'work', 'repair-log.md'), '# Log\n- tampered\n', 'utf8');
+    await assertParity('repaired lineage tampered log validate --strict-files', [
+      'ledger', 'validate', '<DIR>/source-index.json', '--strict-files',
+    ]);
   } finally {
     rmSync(cliDir, { recursive: true, force: true });
     rmSync(esmDir, { recursive: true, force: true });

@@ -22,6 +22,8 @@
    - 遇到 PDF、Office 等二进制材料时，先寻找或安装抽取工具（如 `pdftotext`、`pypdf`、`pandoc`、`openpyxl`）生成可读的`核查底稿（audit_companion）`，并在记录中写明提取方式以便复现；仅在确已尝试后仍无法提取时登记`未读盲区（Blind Spot）`，并注明尝试过的工具名称。
 6. **可选采集元信息透传**：
    - 衔接网络检索或外部采集来源时，可通过 `--url`（写入 `origin.url`）与 `--acquisition` JSON 对象（`accessed_at`、`published_at`、`publisher`、`method`、`license` 等）透传采集上下文。
+7. **`修复溯源（Repaired Lineage）`原生登记与校验**：
+   - 对存在编码破损、表头重复或脏行拼接的原始文件完成可复现清洗后，保持未改动原件为 `origin`（`provenance: "source"`，严禁标为 `excluded`/`unread` 或原地覆写），在 `--mode normalized_corpus` 或 `--mode normalized_table` 下通过 `--analysis-artifacts`（或 `register-batch` 的 `analysis_artifacts`）原子登记 `repaired_working_file`、`repair_script` 与非空 `repair_log`；后续重跑登记更新角色或备注时自动保留修复产物记录，并在 `ledger validate --strict-files` 与 `gate` 中强制核验磁盘实存与 SHA-256 摘要。
 
 ## 最小命令流
 

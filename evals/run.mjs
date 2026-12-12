@@ -6,7 +6,7 @@
  *   1. 核心枚举、交付硬门禁（fact-audit/1.1.0）与续检一致性；
  *   2. 来源台账契约回归（evals/source-index.mjs）；
  *   3. 来源台账 CLI 与并发锁回归（evals/source-index-cli.mjs）；
- *   4. 四条轻确定性护栏回归（evals/guardrails.mjs）；
+ *   4. 四重确定性门禁回归（evals/guardrails.mjs）；
  *   5. v3 统一 CLI、四漏洞封堵与 verified_analysis 回归（evals/v3-unified-cli.mjs）。
  */
 import { createHash } from 'node:crypto';
@@ -184,7 +184,7 @@ console.log('\n[交付门：必须拦得住]');
     }],
   }), null, 2));
   const r4 = await run(['gate', p4]);
-  if (r4.code === 0) ok('fact-audit/1.1.0 + source-index/3.0.0 全护栏通过 → gate 放行');
+  if (r4.code === 0) ok('fact-audit/1.1.0 + source-index/3.0.0 四重门禁通过 → gate 放行');
   else bad(`该放行却没放行：${JSON.stringify(codes(r4))} ${JSON.stringify(r4.out?.errors)}`);
 }
 
@@ -199,7 +199,7 @@ console.log('\n[一致性与盲区]');
 
   const a2 = tmp('a-noblind.json', JSON.stringify(auditFor(driftPath, driftSurf, 'drift-surface.json', { suspects: [], blind_spots: [] }), null, 2));
   const r2 = await run(['gate', a2]);
-  if (r2.code !== 0 && codes(r2).includes('blind_spot_not_carried')) ok('来源索引的盲区没抄过来 → blind_spot_not_carried');
+  if (r2.code !== 0 && codes(r2).includes('blind_spot_not_carried')) ok('来源台账的盲区没抄过来 → blind_spot_not_carried');
   else bad(`盲区丢失没被拦住：${JSON.stringify(codes(r2))}`);
 }
 

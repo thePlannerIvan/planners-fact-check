@@ -14,6 +14,11 @@ import { resolve } from 'node:path';
 
 const schemaCache = new Map();
 const patternCache = new Map();
+const ISO_DATE_TIME_RE = /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])[T ](?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?$/i;
+
+function isValidIsoDateTime(value) {
+  return ISO_DATE_TIME_RE.test(value) && !Number.isNaN(Date.parse(value));
+}
 
 export function loadSchemaCached(schemaPath) {
   const abs = resolve(schemaPath);
@@ -63,9 +68,17 @@ export function validateSchema(node, schema, onError, path = '$') {
     if (schema.pattern && !getCompiledPattern(schema.pattern).test(node)) {
       onError('pattern', `${path} 不匹配 ${schema.pattern}`);
     }
+    if (schema.format === 'date-time' && !isValidIsoDateTime(node)) {
+      onError('format', `${path} 不是合法的 ISO date-time`);
+    }
   }
-  if (typeof node === 'number' && schema.minimum !== undefined && node < schema.minimum) {
-    onError('minimum', `${path} 小于 ${schema.minimum}`);
+  if (typeof node === 'number') {
+    if (schema.minimum !== undefined && node < schema.minimum) {
+      onError('minimum', `${path} 小于 ${schema.minimum}`);
+    }
+    if (schema.maximum !== undefined && node > schema.maximum) {
+      onError('maximum', `${path} 大于 ${schema.maximum}`);
+    }
   }
   if (Array.isArray(node)) {
     if (schema.minItems !== undefined && node.length < schema.minItems) {
@@ -76,21 +89,30 @@ export function validateSchema(node, schema, onError, path = '$') {
     }
   }
   if (node && typeof node === 'object' && !Array.isArray(node)) {
+    const keys = Object.keys(node);
+    if (schema.minProperties !== undefined && keys.length < schema.minProperties) {
+      onError('minProperties', `${path} 至少需要 ${schema.minProperties} 个属性`);
+    }
     for (const r of schema.required || []) {
-      if (!(r in node)) onError('required', `${path} 缺少必填字段 ${r}`);
+      if (!Object.prototype.hasOwnProperty.call(node, r)) onError('required', `${path} 缺少必填字段 ${r}`);
+    }
+    if (schema.propertyNames && typeof schema.propertyNames === 'object') {
+      for (const k of keys) {
+        validateSchema(k, schema.propertyNames, onError, `${path}.${k}`);
+      }
     }
     const props = schema.properties || {};
     if (schema.additionalProperties === false) {
-      for (const k of Object.keys(node)) {
-        if (!(k in props)) onError('additionalProperties', `${path} 出现未定义字段 ${k}`);
+      for (const k of keys) {
+        if (!Object.prototype.hasOwnProperty.call(props, k)) onError('additionalProperties', `${path} 出现未定义字段 ${k}`);
       }
     } else if (schema.additionalProperties && typeof schema.additionalProperties === 'object') {
-      for (const k of Object.keys(node)) {
-        if (!(k in props)) validateSchema(node[k], schema.additionalProperties, onError, `${path}.${k}`);
+      for (const k of keys) {
+        if (!Object.prototype.hasOwnProperty.call(props, k)) validateSchema(node[k], schema.additionalProperties, onError, `${path}.${k}`);
       }
     }
     for (const [k, s] of Object.entries(props)) {
-      if (k in node) validateSchema(node[k], s, onError, `${path}.${k}`);
+      if (Object.prototype.hasOwnProperty.call(node, k)) validateSchema(node[k], s, onError, `${path}.${k}`);
     }
   }
 }

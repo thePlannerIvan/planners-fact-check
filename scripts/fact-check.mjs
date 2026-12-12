@@ -6,7 +6,7 @@
  *   ledger   init | register | register-batch | blind-spot | import-analysis | stamp | validate
  *   surface  预扫成品枚举事实候选项与孤儿数字
  *   audit    校验 fact-audit/1.1.0 草稿（允许未修正项，供作者返修）
- *   gate     执行交付硬门禁（连带校验来源台账、四条护栏全开、零降级绕过）
+ *   gate     执行交付硬门禁（连带校验来源台账、四重确定性门禁全开、零降级绕过）
  */
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';

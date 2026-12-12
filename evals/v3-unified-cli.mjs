@@ -636,7 +636,7 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
       && missedOrphans.length === 0
       && summarySkipped
     ) {
-      ok('surface 完整屏蔽 Markdown 围栏/行内代码/标题序号/链接路径与 JSONL 技术字段，排除 summary 并纳入中文成数孤儿');
+      ok('surface 完整屏蔽 Markdown 多行代码块/行内代码/标题序号/链接路径与 JSONL 技术字段，排除 summary 并纳入中文成数孤儿');
     } else {
       bad(`surface 过滤/孤儿异常：leakedNoise=${JSON.stringify(leakedNoise)} falseOrphans=${JSON.stringify(falseOrphans)} missedOrphans=${JSON.stringify(missedOrphans)} summarySkipped=${summarySkipped}`);
     }

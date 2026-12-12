@@ -290,15 +290,25 @@ test('Slice 2: parseCjkNumberValue & surface accurately scan and parse compound 
       contract_version: 'source-index/3.0.0',
       source_root: '.',
       index_sha256: null,
-      sources: [{
-        source_id: 'va-1',
-        origin: { path: 'results.json', sha256: null },
-        kind: 'document',
-        role: '分析结果',
-        provenance: 'verified_derived',
-        audit_layer: { mode: 'verified_analysis', analysis_artifacts: ['results.json'], derived_from_sources: ['raw-1'] },
-        coverage: { status: 'full' },
-      }],
+      sources: [
+        {
+          source_id: 'raw-1',
+          origin: { path: 'results.json', sha256: null },
+          kind: 'document',
+          role: '原始底表',
+          provenance: 'source',
+          coverage: { status: 'full' },
+        },
+        {
+          source_id: 'va-1',
+          origin: { path: 'results.json', sha256: null },
+          kind: 'document',
+          role: '分析结果',
+          provenance: 'verified_derived',
+          audit_layer: { mode: 'verified_analysis', analysis_artifacts: ['results.json'], derived_from_sources: ['raw-1'] },
+          coverage: { status: 'full' },
+        },
+      ],
       blind_spots: [],
     }), 'utf8');
 
@@ -1440,6 +1450,834 @@ test('Slice 5.8 (B.2): write commands strictly refuse mutating legacy source-ind
     assert.notEqual(impRes.code, 0, 'import-analysis targeting 2.1.0 ledger MUST fail');
     assert.match(`${impRes.stdout}\n${impRes.stderr}`, /legacy_ledger_write_forbidden/);
     assert.equal(readFileSync(legacyIdxPath, 'utf8'), originalRaw);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Slice 6.1 (Ticket #03): register & register-batch natively persist and preserve repaired lineage analysis_artifacts across normalized_corpus & normalized_table (CLI & ESM parity)', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { createHash } = await import('node:crypto');
+  const { symlinkSync } = await import('node:fs');
+  const cliScript = resolve(HERE, '..', 'scripts', 'fact-check.mjs');
+  const sha = (buf) => createHash('sha256').update(buf).digest('hex');
+
+  const runSubproc = (argv, { cwd, input } = {}) => {
+    const r = spawnSync(process.execPath, [cliScript, ...argv], {
+      encoding: 'utf8',
+      ...(cwd ? { cwd } : {}),
+      ...(input !== undefined ? { input } : {}),
+    });
+    return { code: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+  };
+
+  const dir = mkdtempSync(join(tmpdir(), 'fc-repaired-reg-'));
+  try {
+    const setupWorkspace = (subName) => {
+      const base = join(dir, subName);
+      mkdirSync(join(base, 'raw'), { recursive: true });
+      mkdirSync(join(base, 'work'), { recursive: true });
+      mkdirSync(join(base, 'run'), { recursive: true });
+
+      const dirtyRaw = 'id,text,score\n1,好用,9\nid,text,score\n2,一般,6\n';
+      const cleanWork = 'id,text,score\n1,好用,9\n2,一般,6\n';
+      const repairScript = '#!/usr/bin/env python3\nprint("dedup stitched header")\n';
+      const repairLog = '# Repair Log\n\n- Removed duplicate header row at line 3.\n';
+      const normCorpus = '{"record_id":"r1","text":"好用","score":9}\n{"record_id":"r2","text":"一般","score":6}\n';
+      const normTable = '{"record_id":"r1","score":9}\n{"record_id":"r2","score":6}\n';
+
+      writeFileSync(join(base, 'raw', 'dirty.csv'), dirtyRaw, 'utf8');
+      writeFileSync(join(base, 'work', 'clean.csv'), cleanWork, 'utf8');
+      writeFileSync(join(base, 'work', 'repair.py'), repairScript, 'utf8');
+      writeFileSync(join(base, 'work', 'repair-log.md'), repairLog, 'utf8');
+      writeFileSync(join(base, 'run', 'normalized-corpus.jsonl'), normCorpus, 'utf8');
+      writeFileSync(join(base, 'run', 'normalized-table.jsonl'), normTable, 'utf8');
+
+      return {
+        base,
+        idxPath: join(base, 'run', 'source-index.json'),
+        hashes: {
+          raw: sha(Buffer.from(dirtyRaw, 'utf8')),
+          working: sha(Buffer.from(cleanWork, 'utf8')),
+          script: sha(Buffer.from(repairScript, 'utf8')),
+          log: sha(Buffer.from(repairLog, 'utf8')),
+        },
+      };
+    };
+
+    const esmWs = setupWorkspace('esm');
+    const cliWs = setupWorkspace('cli');
+
+    await runFactCheck(['ledger', 'init', esmWs.idxPath, '--source-root', '..']);
+    runSubproc(['ledger', 'init', cliWs.idxPath, '--source-root', '..']);
+
+    const repairedArtifactsNoHash = [
+      { role: 'repaired_working_file', path: '../work/clean.csv' },
+      { role: 'repair_script', path: '../work/repair.py' },
+      { role: 'repair_log', path: '../work/repair-log.md' },
+    ];
+    const repairedAnchors = [
+      { kind: 'corpus-lines', value: '1-2' },
+      { kind: 'file', value: 'raw/dirty.csv' },
+      { kind: 'repaired-working-file', value: 'work/clean.csv', note: '移除拼接重复表头' },
+      { kind: 'repair-script', value: 'work/repair.py' },
+      { kind: 'repair-log', value: 'work/repair-log.md' },
+    ];
+
+    // 1. Single-entry `ledger register` under mode=normalized_corpus persists & pins analysis_artifacts (ESM & CLI parity)
+    const buildRegArgs = (idxPath) => [
+      'ledger', 'register', idxPath,
+      '--id', 'src-corpus-rep',
+      '--path', 'raw/dirty.csv',
+      '--kind', 'corpus',
+      '--role', '原始评论导出',
+      '--provenance', 'source',
+      '--mode', 'normalized_corpus',
+      '--audit-path', 'normalized-corpus.jsonl',
+      '--audit-method', 'quali-ingest/1.0 | repaired_from: 移除拼接重复表头',
+      '--snapshot-sha256', esmWs.hashes.working,
+      '--analysis-artifacts', JSON.stringify(repairedArtifactsNoHash),
+      '--anchors', JSON.stringify(repairedAnchors),
+      '--notes', '初版备注',
+      '--stamp',
+    ];
+    const regEsm = await runFactCheck(buildRegArgs(esmWs.idxPath));
+    const regCli = runSubproc(buildRegArgs(cliWs.idxPath));
+    assert.equal(regEsm.code, 0, `ESM register failed: ${regEsm.stderr}\n${regEsm.stdout}`);
+    assert.equal(regCli.code, 0, `CLI register failed: ${regCli.stderr}\n${regCli.stdout}`);
+    assert.equal(readFileSync(esmWs.idxPath, 'utf8'), readFileSync(cliWs.idxPath, 'utf8'), 'ESM and CLI must write byte-identical source-index.json');
+
+    const docAfterReg = JSON.parse(readFileSync(esmWs.idxPath, 'utf8'));
+    const corpusSrc = docAfterReg.sources.find((s) => s.source_id === 'src-corpus-rep');
+    assert.deepEqual(corpusSrc.audit_layer.analysis_artifacts, [
+      { role: 'repaired_working_file', path: '../work/clean.csv', sha256: esmWs.hashes.working },
+      { role: 'repair_script', path: '../work/repair.py', sha256: esmWs.hashes.script },
+      { role: 'repair_log', path: '../work/repair-log.md', sha256: esmWs.hashes.log },
+    ]);
+
+    // 2. Batch `ledger register-batch` under mode=normalized_table natively persists analysis_artifacts (matching buildRepairedAuditArtifacts)
+    const makeBatchPayload = (hashes) => JSON.stringify([
+      {
+        source_id: 'src-table-rep',
+        path: 'raw/dirty.csv',
+        kind: 'workbook',
+        role: '原始渠道表',
+        provenance: 'source',
+        mode: 'normalized_table',
+        audit_path: 'normalized-table.jsonl',
+        audit_method: 'planners-quanti-box/quanti-normalize | repaired_from: 移除拼接重复表头',
+        snapshot_sha256: hashes.working,
+        analysis_artifacts: [
+          { role: 'repaired_working_file', path: '../work/clean.csv', sha256: hashes.working },
+          { role: 'repair_script', path: '../work/repair.py', sha256: hashes.script },
+          { role: 'repair_log', path: '../work/repair-log.md', sha256: hashes.log },
+        ],
+        anchors: [{ kind: 'normalized-rows', value: '1-2' }],
+        notes: '定量初版',
+      },
+    ]);
+    const batchEsm = await runFactCheck(['ledger', 'register-batch', esmWs.idxPath, '--stamp'], { input: makeBatchPayload(esmWs.hashes) });
+    const batchCli = runSubproc(['ledger', 'register-batch', cliWs.idxPath, '--stamp'], { input: makeBatchPayload(cliWs.hashes) });
+    assert.equal(batchEsm.code, 0, `ESM register-batch failed: ${batchEsm.stderr}\n${batchEsm.stdout}`);
+    assert.equal(batchCli.code, 0, `CLI register-batch failed: ${batchCli.stderr}\n${batchCli.stdout}`);
+    assert.equal(readFileSync(esmWs.idxPath, 'utf8'), readFileSync(cliWs.idxPath, 'utf8'));
+
+    const docAfterBatch = JSON.parse(readFileSync(esmWs.idxPath, 'utf8'));
+    const tableSrc = docAfterBatch.sources.find((s) => s.source_id === 'src-table-rep');
+    assert.equal(tableSrc.audit_layer.analysis_artifacts.length, 3);
+    assert.equal(tableSrc.audit_layer.analysis_artifacts[2].role, 'repair_log');
+    assert.equal(tableSrc.audit_layer.analysis_artifacts[2].sha256, esmWs.hashes.log);
+
+    // 3a. Re-running `register` updating notes/role WITHOUT `--mode` or `--analysis-artifacts` preserves existing repaired artifacts & audit_layer
+    const updNoModeArgs = (idxPath) => [
+      'ledger', 'register', idxPath,
+      '--id', 'src-corpus-rep',
+      '--path', 'raw/dirty.csv',
+      '--kind', 'corpus',
+      '--role', '更新后的评论导出角色',
+      '--provenance', 'source',
+      '--notes', '补充了人工核对说明',
+      '--stamp',
+    ];
+    const upd1Esm = await runFactCheck(updNoModeArgs(esmWs.idxPath));
+    const upd1Cli = runSubproc(updNoModeArgs(cliWs.idxPath));
+    assert.equal(upd1Esm.code, 0, `ESM update without --mode failed: ${upd1Esm.stderr}\n${upd1Esm.stdout}`);
+    assert.equal(upd1Cli.code, 0, `CLI update without --mode failed: ${upd1Cli.stderr}\n${upd1Cli.stdout}`);
+    const afterUpd1 = JSON.parse(readFileSync(esmWs.idxPath, 'utf8')).sources.find((s) => s.source_id === 'src-corpus-rep');
+    assert.equal(afterUpd1.role, '更新后的评论导出角色');
+    assert.equal(afterUpd1.notes, '补充了人工核对说明');
+    assert.equal(afterUpd1.audit_layer.mode, 'normalized_corpus');
+    assert.equal(afterUpd1.audit_layer.method, 'quali-ingest/1.0 | repaired_from: 移除拼接重复表头');
+    assert.deepEqual(afterUpd1.audit_layer.analysis_artifacts, corpusSrc.audit_layer.analysis_artifacts);
+    assert.deepEqual(afterUpd1.anchors, repairedAnchors);
+
+    // 3b. Re-running `register-batch` WITH same mode=normalized_table & audit_path but omitting analysis_artifacts ALSO preserves repaired artifacts
+    const updSameModeBatch = JSON.stringify([
+      {
+        source_id: 'src-table-rep',
+        path: 'raw/dirty.csv',
+        kind: 'workbook',
+        role: '更新后的渠道表角色',
+        provenance: 'source',
+        mode: 'normalized_table',
+        audit_path: 'normalized-table.jsonl',
+        notes: '仅改备注不丢修复产物',
+      },
+    ]);
+    const upd2Esm = await runFactCheck(['ledger', 'register-batch', esmWs.idxPath, '--stamp'], { input: updSameModeBatch });
+    const upd2Cli = runSubproc(['ledger', 'register-batch', cliWs.idxPath, '--stamp'], { input: updSameModeBatch });
+    assert.equal(upd2Esm.code, 0, `${upd2Esm.stderr}\n${upd2Esm.stdout}`);
+    assert.equal(upd2Cli.code, 0, `${upd2Cli.stderr}\n${upd2Cli.stdout}`);
+    const afterUpd2 = JSON.parse(readFileSync(esmWs.idxPath, 'utf8')).sources.find((s) => s.source_id === 'src-table-rep');
+    assert.equal(afterUpd2.role, '更新后的渠道表角色');
+    assert.equal(afterUpd2.notes, '仅改备注不丢修复产物');
+    assert.deepEqual(afterUpd2.audit_layer.analysis_artifacts, tableSrc.audit_layer.analysis_artifacts);
+
+    // 3c. Explicit audit_layer reset (`--mode source_file` or `--analysis-artifacts null`) clears analysis_artifacts cleanly
+    const resetClearRes = await runFactCheck([
+      'ledger', 'register', esmWs.idxPath,
+      '--id', 'src-table-rep',
+      '--path', 'raw/dirty.csv',
+      '--kind', 'workbook',
+      '--role', '显式重置为原文件模式',
+      '--provenance', 'source',
+      '--mode', 'source_file',
+      '--stamp',
+    ]);
+    assert.equal(resetClearRes.code, 0, `${resetClearRes.stderr}\n${resetClearRes.stdout}`);
+    const afterReset = JSON.parse(readFileSync(esmWs.idxPath, 'utf8')).sources.find((s) => s.source_id === 'src-table-rep');
+    assert.equal(afterReset.audit_layer.mode, 'source_file');
+    assert.equal(afterReset.audit_layer.analysis_artifacts, undefined);
+
+    // 4. Reject invalid repaired registrations: wrong artifact sha256, incomplete repair roles, empty log, in-place symlink
+    const badHashRes = await runFactCheck([
+      'ledger', 'register', esmWs.idxPath,
+      '--id', 'bad-hash-rep',
+      '--path', 'raw/dirty.csv',
+      '--kind', 'corpus',
+      '--role', '伪造哈希',
+      '--provenance', 'source',
+      '--mode', 'normalized_corpus',
+      '--audit-path', 'normalized-corpus.jsonl',
+      '--analysis-artifacts', JSON.stringify([
+        { role: 'repaired_working_file', path: '../work/clean.csv', sha256: esmWs.hashes.working },
+        { role: 'repair_script', path: '../work/repair.py', sha256: esmWs.hashes.script },
+        { role: 'repair_log', path: '../work/repair-log.md', sha256: '0'.repeat(64) },
+      ]),
+    ]);
+    assert.notEqual(badHashRes.code, 0, 'register MUST reject mismatched caller-supplied sha256 on repair_log');
+
+    const incompleteRolesRes = await runFactCheck([
+      'ledger', 'register', esmWs.idxPath,
+      '--id', 'bad-incomplete-rep',
+      '--path', 'raw/dirty.csv',
+      '--kind', 'corpus',
+      '--role', '缺日志角色',
+      '--provenance', 'source',
+      '--mode', 'normalized_corpus',
+      '--audit-path', 'normalized-corpus.jsonl',
+      '--analysis-artifacts', JSON.stringify([
+        { role: 'repaired_working_file', path: '../work/clean.csv' },
+        { role: 'repair_script', path: '../work/repair.py' },
+      ]),
+    ]);
+    assert.notEqual(incompleteRolesRes.code, 0, 'register MUST reject repaired analysis_artifacts missing repair_log');
+
+    writeFileSync(join(esmWs.base, 'work', 'empty-log.md'), '   \n', 'utf8');
+    const emptyLogRes = await runFactCheck([
+      'ledger', 'register', esmWs.idxPath,
+      '--id', 'bad-empty-log',
+      '--path', 'raw/dirty.csv',
+      '--kind', 'corpus',
+      '--role', '空修复日志',
+      '--provenance', 'source',
+      '--mode', 'normalized_corpus',
+      '--audit-path', 'normalized-corpus.jsonl',
+      '--analysis-artifacts', JSON.stringify([
+        { role: 'repaired_working_file', path: '../work/clean.csv' },
+        { role: 'repair_script', path: '../work/repair.py' },
+        { role: 'repair_log', path: '../work/empty-log.md' },
+      ]),
+    ]);
+    assert.notEqual(emptyLogRes.code, 0, 'register MUST reject empty repair_log');
+
+    symlinkSync(join(esmWs.base, 'raw', 'dirty.csv'), join(esmWs.base, 'work', 'inplace-alias.csv'));
+    const inPlaceRes = await runFactCheck([
+      'ledger', 'register', esmWs.idxPath,
+      '--id', 'bad-inplace-rep',
+      '--path', 'raw/dirty.csv',
+      '--kind', 'corpus',
+      '--role', '原地改原件别名',
+      '--provenance', 'source',
+      '--mode', 'normalized_corpus',
+      '--audit-path', 'normalized-corpus.jsonl',
+      '--analysis-artifacts', JSON.stringify([
+        { role: 'repaired_working_file', path: '../work/inplace-alias.csv' },
+        { role: 'repair_script', path: '../work/repair.py' },
+        { role: 'repair_log', path: '../work/repair-log.md' },
+      ]),
+    ]);
+    assert.notEqual(inPlaceRes.code, 0, 'register MUST reject repaired_working_file pointing to raw origin via symlink');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Slice 6.2 (Ticket #03): ledger validate --strict-files & fact-check gate strictly enforce repaired lineage disk existence and SHA-256 integrity (direct & transitive)', async () => {
+  const { createHash } = await import('node:crypto');
+  const { unlinkSync } = await import('node:fs');
+  const sha = (buf) => createHash('sha256').update(buf).digest('hex');
+
+  const dir = mkdtempSync(join(tmpdir(), 'fc-repaired-gate-'));
+  try {
+    mkdirSync(join(dir, 'raw'), { recursive: true });
+    mkdirSync(join(dir, 'work'), { recursive: true });
+    mkdirSync(join(dir, 'run'), { recursive: true });
+    mkdirSync(join(dir, 'downstream', 'raw'), { recursive: true });
+
+    const dirtyRaw = 'id,comment,amount\n1,续航给力,1200\nid,comment,amount\n2,充电快,800\n';
+    const cleanWork = 'id,comment,amount\n1,续航给力,1200\n2,充电快,800\n';
+    const repairScript = '#!/usr/bin/env python3\nprint("strip repeated header")\n';
+    const repairLog = '# Repair Log\n\n- Stripped duplicate header at line 3.\n';
+    const normCorpus = '{"record_id":"r1","text":"续航给力","amount":1200}\n{"record_id":"r2","text":"充电快","amount":800}\n';
+    const normTable = '{"record_id":"r1","amount":1200}\n{"record_id":"r2","amount":800}\n';
+
+    const rawPath = join(dir, 'raw', 'dirty.csv');
+    const cleanPath = join(dir, 'work', 'clean.csv');
+    const scriptPath = join(dir, 'work', 'repair.py');
+    const logPath = join(dir, 'work', 'repair-log.md');
+    const corpusPath = join(dir, 'run', 'normalized-corpus.jsonl');
+    const tablePath = join(dir, 'run', 'normalized-table.jsonl');
+
+    const restoreDiskFiles = () => {
+      writeFileSync(rawPath, dirtyRaw, 'utf8');
+      writeFileSync(cleanPath, cleanWork, 'utf8');
+      writeFileSync(scriptPath, repairScript, 'utf8');
+      writeFileSync(logPath, repairLog, 'utf8');
+      writeFileSync(corpusPath, normCorpus, 'utf8');
+      writeFileSync(tablePath, normTable, 'utf8');
+    };
+    restoreDiskFiles();
+
+    const idxPath = join(dir, 'run', 'source-index.json');
+    await runFactCheck(['ledger', 'init', idxPath, '--source-root', '..']);
+    const batchPayload = JSON.stringify([
+      {
+        source_id: 'src-corpus',
+        path: 'raw/dirty.csv',
+        kind: 'corpus',
+        role: '清洗后评论语料',
+        provenance: 'source',
+        mode: 'normalized_corpus',
+        audit_path: 'normalized-corpus.jsonl',
+        audit_method: 'quali-ingest/1.0 | repaired_from: 移除拼接重复表头',
+        snapshot_sha256: sha(Buffer.from(cleanWork, 'utf8')),
+        analysis_artifacts: [
+          { role: 'repaired_working_file', path: '../work/clean.csv' },
+          { role: 'repair_script', path: '../work/repair.py' },
+          { role: 'repair_log', path: '../work/repair-log.md' },
+        ],
+        anchors: [
+          { kind: 'corpus-lines', value: '1-2' },
+          { kind: 'repaired-working-file', value: 'work/clean.csv' },
+          { kind: 'repair-script', value: 'work/repair.py' },
+          { kind: 'repair-log', value: 'work/repair-log.md' },
+        ],
+      },
+      {
+        source_id: 'src-table',
+        path: 'raw/dirty.csv',
+        kind: 'workbook',
+        role: '清洗后观测表',
+        provenance: 'source',
+        mode: 'normalized_table',
+        audit_path: 'normalized-table.jsonl',
+        audit_method: 'quanti-normalize/1.0 | repaired_from: 移除拼接重复表头',
+        snapshot_sha256: sha(Buffer.from(cleanWork, 'utf8')),
+        analysis_artifacts: [
+          { role: 'repaired_working_file', path: '../work/clean.csv' },
+          { role: 'repair_script', path: '../work/repair.py' },
+          { role: 'repair_log', path: '../work/repair-log.md' },
+        ],
+      },
+    ]);
+    const regRes = await runFactCheck(['ledger', 'register-batch', idxPath, '--stamp', '--strict-files'], { input: batchPayload });
+    assert.equal(regRes.code, 0, `${regRes.stderr}\n${regRes.stdout}`);
+    const cleanIdxRaw = readFileSync(idxPath, 'utf8');
+    const cleanIdxDoc = JSON.parse(cleanIdxRaw);
+
+    // Prepare deliverable + surface + fact-audit directly against run/source-index.json
+    const draftPath = join(dir, 'run', 'deliverable.md');
+    writeFileSync(draftPath, '# 结论\n\n核心销售额 1200 元，次席 800 元。\n', 'utf8');
+    const surfPath = join(dir, 'run', 'surface.json');
+    const surfRes = await runFactCheck(['surface', draftPath, '--source-index', idxPath, '--out', surfPath]);
+    assert.equal(surfRes.code, 0, surfRes.stderr);
+
+    const auditPath = join(dir, 'run', 'fact-audit.json');
+    const writeAuditForIdx = (indexSha) => {
+      writeFileSync(auditPath, JSON.stringify({
+        contract_version: 'fact-audit/1.1.0',
+        artifact: { path: 'deliverable.md', sha256: surfRes.out.artifact.sha256 },
+        source_index: { path: 'source-index.json', index_sha256: indexSha, read_at: '2026-12-11' },
+        surface: { path: 'surface.json', sha256: surfRes.out.surface_sha256, unmatched_count: 0 },
+        checker: 'hardening.test',
+        checked_at: '2026-12-11',
+        blind_spots: [],
+        suspects: [],
+      }, null, 2), 'utf8');
+    };
+    writeAuditForIdx(cleanIdxDoc.index_sha256);
+
+    // Baseline clean validate --strict-files & gate MUST pass
+    assert.equal((await runFactCheck(['ledger', 'validate', idxPath, '--strict-files'])).code, 0);
+    assert.equal((await runFactCheck(['gate', auditPath])).code, 0);
+
+    // Also set up a downstream project importing verified_analysis from `run/` to verify transitive gate enforcement
+    writeFileSync(join(dir, 'run', 'analysis-report.md'), '# 分析\n\n总额 2000 元。\n', 'utf8');
+    writeFileSync(join(dir, 'run', 'analysis-results.json'), JSON.stringify({ total: 2000 }), 'utf8');
+    writeFileSync(join(dir, 'run', 'verified-analysis.json'), JSON.stringify({
+      contract_version: 'verified-analysis/1.0.0',
+      source_id: 'va-repaired',
+      report_path: 'analysis-report.md',
+      kind: 'document',
+      role: '基于清洗源的分析结果',
+      method: 'planners-quanti-box/v3',
+      source_index: 'source-index.json',
+      derived_from_sources: ['src-corpus', 'src-table'],
+      analysis_artifacts: [{ role: 'results', path: 'analysis-results.json' }],
+    }, null, 2), 'utf8');
+
+    const downIdx = join(dir, 'downstream', 'source-index.json');
+    await runFactCheck(['ledger', 'init', downIdx, '--source-root', 'raw']);
+    const impRes = await runFactCheck(['ledger', 'import-analysis', downIdx, '--from-analysis', join(dir, 'run'), '--stamp', '--strict-files']);
+    assert.equal(impRes.code, 0, `${impRes.stderr}\n${impRes.stdout}`);
+    const downIdxDoc = JSON.parse(readFileSync(downIdx, 'utf8'));
+    const downDraft = join(dir, 'downstream', 'deck.md');
+    writeFileSync(downDraft, '# 提案\n\n总额 2000 元。\n', 'utf8');
+    const downSurfPath = join(dir, 'downstream', 'surface.json');
+    const downSurf = (await runFactCheck(['surface', downDraft, '--source-index', downIdx, '--out', downSurfPath])).out;
+    const downAuditPath = join(dir, 'downstream', 'fact-audit.json');
+    writeFileSync(downAuditPath, JSON.stringify({
+      contract_version: 'fact-audit/1.1.0',
+      artifact: { path: 'deck.md', sha256: downSurf.artifact.sha256 },
+      source_index: { path: 'source-index.json', index_sha256: downIdxDoc.index_sha256, read_at: '2026-12-11' },
+      surface: { path: 'surface.json', sha256: downSurf.surface_sha256, unmatched_count: 0 },
+      checker: 'hardening.test',
+      checked_at: '2026-12-11',
+      blind_spots: [],
+      suspects: [],
+    }, null, 2), 'utf8');
+    assert.equal((await runFactCheck(['gate', downAuditPath])).code, 0, 'clean downstream gate must pass');
+
+    const assertBlockedBoth = async (label, expectedCode) => {
+      const valStrict = await runFactCheck(['ledger', 'validate', idxPath, '--strict-files']);
+      assert.notEqual(valStrict.code, 0, `${label}: validate --strict-files MUST fail`);
+      const valCodes = (valStrict.out?.errors || []).map((e) => e.code);
+      assert.ok(valCodes.includes(expectedCode), `${label}: expected ${expectedCode} in validate --strict-files, got ${JSON.stringify(valStrict.out?.errors)}`);
+
+      const gateDirect = await runFactCheck(['gate', auditPath]);
+      assert.notEqual(gateDirect.code, 0, `${label}: direct gate MUST fail`);
+      const gateMsg = JSON.stringify(gateDirect.out?.errors || []);
+      assert.ok(gateMsg.includes(expectedCode), `${label}: expected ${expectedCode} in direct gate errors, got ${gateMsg}`);
+    };
+
+    // Negative 1: Missing repair-log.md, repair.py, clean.csv on disk
+    for (const [targetFile, expectedCode, label] of [
+      [logPath, 'repaired_log_missing', 'deleted repair-log.md'],
+      [scriptPath, 'repaired_script_missing', 'deleted repair.py'],
+      [cleanPath, 'repaired_working_file_missing', 'deleted repaired working file'],
+    ]) {
+      restoreDiskFiles();
+      writeFileSync(idxPath, cleanIdxRaw, 'utf8');
+      writeAuditForIdx(cleanIdxDoc.index_sha256);
+      unlinkSync(targetFile);
+      await assertBlockedBoth(label, expectedCode);
+
+      // Downstream transitive gate must ALSO fail when upstream repair artifact is deleted!
+      const downGate = await runFactCheck(['gate', downAuditPath]);
+      assert.notEqual(downGate.code, 0, `${label}: transitive downstream gate MUST also fail`);
+    }
+
+    // Negative 2: Byte tampering / SHA-256 drift on repair-log.md, repair.py, clean.csv
+    for (const [targetFile, mutatedContent, expectedCode, label] of [
+      [logPath, `${repairLog}\n- stealth edit\n`, 'repaired_log_hash_mismatch', 'tampered repair-log.md'],
+      [scriptPath, `${repairScript}# tampered\n`, 'repaired_script_hash_mismatch', 'tampered repair.py'],
+      [cleanPath, `${cleanWork}3,伪造,999\n`, 'repaired_working_file_hash_mismatch', 'tampered repaired working file'],
+    ]) {
+      restoreDiskFiles();
+      writeFileSync(idxPath, cleanIdxRaw, 'utf8');
+      writeAuditForIdx(cleanIdxDoc.index_sha256);
+      writeFileSync(targetFile, mutatedContent, 'utf8');
+      await assertBlockedBoth(label, expectedCode);
+
+      const downGate = await runFactCheck(['gate', downAuditPath]);
+      assert.notEqual(downGate.code, 0, `${label}: transitive downstream gate MUST also fail`);
+    }
+
+    // Negative 3: Hand-edited source-index.json dropping repair_log from analysis_artifacts (even if re-stamped without --strict-files!)
+    restoreDiskFiles();
+    const droppedDoc = JSON.parse(cleanIdxRaw);
+    droppedDoc.sources[0].audit_layer.analysis_artifacts = droppedDoc.sources[0].audit_layer.analysis_artifacts.filter(
+      (a) => a.role !== 'repair_log',
+    );
+    droppedDoc.index_sha256 = computeIndexSha256(droppedDoc);
+    writeFileSync(idxPath, JSON.stringify(droppedDoc, null, 2) + '\n', 'utf8');
+    const droppedSurf = (await runFactCheck(['surface', draftPath, '--source-index', idxPath, '--out', surfPath])).out;
+    writeFileSync(auditPath, JSON.stringify({
+      contract_version: 'fact-audit/1.1.0',
+      artifact: { path: 'deliverable.md', sha256: droppedSurf.artifact.sha256 },
+      source_index: { path: 'source-index.json', index_sha256: droppedDoc.index_sha256, read_at: '2026-12-11' },
+      surface: { path: 'surface.json', sha256: droppedSurf.surface_sha256, unmatched_count: 0 },
+      checker: 'hardening.test',
+      checked_at: '2026-12-11',
+      blind_spots: [],
+      suspects: [],
+    }, null, 2), 'utf8');
+    await assertBlockedBoth('dropped repair_log from analysis_artifacts', 'repaired_log_missing');
+
+    // Negative 4: Empty repair-log.md even with matching SHA-256 in source-index.json -> blocked with repaired_log_empty
+    restoreDiskFiles();
+    writeFileSync(logPath, '   \n', 'utf8');
+    const emptyLogSha = sha(readFileSync(logPath));
+    const emptyLogDoc = JSON.parse(cleanIdxRaw);
+    for (const s of emptyLogDoc.sources) {
+      const logArt = s.audit_layer.analysis_artifacts.find((a) => a.role === 'repair_log');
+      if (logArt) logArt.sha256 = emptyLogSha;
+    }
+    emptyLogDoc.index_sha256 = computeIndexSha256(emptyLogDoc);
+    writeFileSync(idxPath, JSON.stringify(emptyLogDoc, null, 2) + '\n', 'utf8');
+    const emptySurf = (await runFactCheck(['surface', draftPath, '--source-index', idxPath, '--out', surfPath])).out;
+    writeFileSync(auditPath, JSON.stringify({
+      contract_version: 'fact-audit/1.1.0',
+      artifact: { path: 'deliverable.md', sha256: emptySurf.artifact.sha256 },
+      source_index: { path: 'source-index.json', index_sha256: emptyLogDoc.index_sha256, read_at: '2026-12-11' },
+      surface: { path: 'surface.json', sha256: emptySurf.surface_sha256, unmatched_count: 0 },
+      checker: 'hardening.test',
+      checked_at: '2026-12-11',
+      blind_spots: [],
+      suspects: [],
+    }, null, 2), 'utf8');
+    await assertBlockedBoth('whitespace-only repair-log.md', 'repaired_log_empty');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Slice 6.3 (Ticket #03): surface recursively inspects cross-project upstream_source_index (even when upstream_provenance is omitted or stale) and auto-creates missing --out parent directories', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const cliScript = resolve(HERE, '..', 'scripts', 'fact-check.mjs');
+
+  const dir = mkdtempSync(join(tmpdir(), 'fc-surface-cross-hop-'));
+  try {
+    // 1. Auto-mkdir for `surface --out nested/a/b/surface.json` (both ESM and CLI parity)
+    const simpleMd = join(dir, 'simple.md');
+    writeFileSync(simpleMd, '销量 420 台。\n', 'utf8');
+    const nestedEsmOut = join(dir, 'nested-esm', 'deep', 'sub', 'surface.json');
+    const nestedCliOut = join(dir, 'nested-cli', 'deep', 'sub', 'surface.json');
+
+    const esmMk = await runFactCheck(['surface', simpleMd, '--out', nestedEsmOut]);
+    const cliMk = spawnSync(process.execPath, [cliScript, 'surface', simpleMd, '--out', nestedCliOut], { encoding: 'utf8' });
+    assert.equal(esmMk.code, 0, `ESM surface --out nested dir failed: ${esmMk.stderr}`);
+    assert.equal(cliMk.status, 0, `CLI surface --out nested dir failed: ${cliMk.stderr}`);
+    assert.equal(existsSync(nestedEsmOut), true);
+    assert.equal(existsSync(nestedCliOut), true);
+
+    // 2. 1-hop cross-project verified_analysis with omitted OR stale upstream_provenance
+    const upDir = join(dir, 'upstream');
+    const downDir = join(dir, 'downstream');
+    mkdirSync(join(upDir, 'raw'), { recursive: true });
+    mkdirSync(downDir, { recursive: true });
+
+    writeFileSync(join(upDir, 'raw', 'good.md'), '销量 100 台。\n', 'utf8');
+    writeFileSync(join(upDir, 'raw', 'sum.md'), '二手摘要 777 台。\n', 'utf8');
+    writeFileSync(join(upDir, 'results.json'), JSON.stringify({ tainted_metric: 777, unread_metric: 888, excl_metric: 999, clean_metric: 555 }), 'utf8');
+    writeFileSync(join(downDir, 'results.json'), JSON.stringify({ tainted_metric: 777, unread_metric: 888, excl_metric: 999, clean_metric: 555 }), 'utf8');
+
+    const upIdxPath = join(upDir, 'source-index.json');
+    writeFileSync(upIdxPath, JSON.stringify({
+      contract_version: 'source-index/3.0.0',
+      source_root: 'raw',
+      index_sha256: null,
+      sources: [
+        {
+          source_id: 'src-good',
+          origin: { path: 'good.md', sha256: null },
+          kind: 'document',
+          role: '合法原件',
+          provenance: 'source',
+          audit_layer: { mode: 'source_file' },
+          coverage: { status: 'full' },
+        },
+        {
+          source_id: 'src-sum',
+          origin: { path: 'sum.md', sha256: null },
+          kind: 'document',
+          role: '无原件摘要',
+          provenance: 'unverified_summary',
+          audit_layer: { mode: 'source_file' },
+          coverage: { status: 'full' },
+        },
+        {
+          source_id: 'src-unread',
+          origin: { path: 'missing.mp4', sha256: null },
+          kind: 'media',
+          coverage: { status: 'unread', reason: '未转写', impact_if_incomplete: '缺访谈' },
+        },
+        {
+          source_id: 'src-excl',
+          origin: { path: 'out.csv', sha256: null },
+          kind: 'workbook',
+          coverage: { status: 'excluded', reason: '排除', impact_if_incomplete: '缺海外' },
+        },
+      ],
+      blind_spots: [],
+    }, null, 2), 'utf8');
+
+    const draftPath = join(downDir, 'deck.md');
+    writeFileSync(draftPath, '指标分别为 777 台、888 台、999 台与 555 台。\n', 'utf8');
+
+    const checkScenario = async (label, derivedFromSources, extraAuditLayer = {}) => {
+      const downIdxPath = join(downDir, `idx-${label}.json`);
+      writeFileSync(downIdxPath, JSON.stringify({
+        contract_version: 'source-index/3.0.0',
+        source_root: '.',
+        index_sha256: null,
+        sources: [
+          {
+            source_id: `va-${label}`,
+            origin: { path: 'results.json', sha256: null },
+            kind: 'document',
+            role: '跨项目分析结果',
+            provenance: 'verified_derived',
+            audit_layer: {
+              mode: 'verified_analysis',
+              analysis_artifacts: ['results.json'],
+              derived_from_sources: derivedFromSources,
+              upstream_source_index: '../upstream/source-index.json',
+              ...extraAuditLayer,
+            },
+            coverage: { status: 'full' },
+          },
+        ],
+        blind_spots: [],
+      }, null, 2), 'utf8');
+      const res = await runFactCheck(['surface', draftPath, '--source-index', downIdxPath]);
+      assert.equal(res.code, 0, `${label} surface failed: ${res.stderr}`);
+      return (res.out?.unmatched_in_sources || []).map((u) => u.surface);
+    };
+
+    // Clean upstream ['src-good'] without upstream_provenance -> numbers ARE admitted into pool
+    const cleanOrphans = await checkScenario('clean', ['src-good']);
+    assert.deepEqual(cleanOrphans, [], 'clean cross-project verified_analysis must admit verified numbers into pool');
+
+    // Omitted upstream_provenance + upstream unverified_summary -> MUST be excluded from pool
+    const omittedSumOrphans = await checkScenario('omitted-sum', ['src-good', 'src-sum']);
+    assert.deepEqual(omittedSumOrphans.sort(), ['555', '777', '888', '999'], 'omitted upstream_provenance with upstream unverified_summary MUST exclude verified_analysis');
+
+    // Stale cached upstream_provenance: ['source'] + actual upstream unverified_summary -> MUST be excluded
+    const staleSumOrphans = await checkScenario('stale-sum', ['src-good', 'src-sum'], { upstream_provenance: ['source'] });
+    assert.deepEqual(staleSumOrphans.sort(), ['555', '777', '888', '999'], 'stale upstream_provenance cache MUST NOT override actual upstream unverified_summary');
+
+    // Omitted or stale upstream_provenance + upstream unread -> MUST be excluded
+    const unreadOrphans = await checkScenario('stale-unread', ['src-good', 'src-unread'], { upstream_provenance: ['source'] });
+    assert.deepEqual(unreadOrphans.sort(), ['555', '777', '888', '999'], 'cross-project verified_analysis with unread upstream MUST be excluded');
+
+    // Omitted or stale upstream_provenance + upstream excluded -> MUST be excluded
+    const exclOrphans = await checkScenario('omitted-excl', ['src-good', 'src-excl']);
+    assert.deepEqual(exclOrphans.sort(), ['555', '777', '888', '999'], 'cross-project verified_analysis with excluded upstream MUST be excluded');
+
+    // 3. 2-hop cross-project recursion: hop0 (excluded or summary) -> hop1 (omits upstream_provenance) -> hop2 (omits upstream_provenance)
+    const hop0 = join(dir, 'hop0');
+    const hop1 = join(dir, 'hop1');
+    const hop2 = join(dir, 'hop2');
+    mkdirSync(hop0, { recursive: true });
+    mkdirSync(hop1, { recursive: true });
+    mkdirSync(hop2, { recursive: true });
+    writeFileSync(join(hop2, 'hop2-res.json'), JSON.stringify({ deep_tainted: 6543 }), 'utf8');
+    writeFileSync(join(hop1, 'hop1-res.json'), JSON.stringify({ deep_tainted: 6543 }), 'utf8');
+    writeFileSync(join(hop0, 'source-index.json'), JSON.stringify({
+      contract_version: 'source-index/2.1.0',
+      source_root: '.',
+      index_sha256: null,
+      sources: [{
+        source_id: 'src-legacy-sum',
+        origin: { path: 's.md', sha256: null },
+        kind: 'document',
+        role: '旧版摘要',
+        provenance: 'summary',
+        audit_layer: { mode: 'source_file' },
+        coverage: { status: 'full' },
+      }],
+      blind_spots: [],
+    }, null, 2), 'utf8');
+    writeFileSync(join(hop1, 'source-index.json'), JSON.stringify({
+      contract_version: 'source-index/3.0.0',
+      source_root: '.',
+      index_sha256: null,
+      sources: [{
+        source_id: 'va-hop1',
+        origin: { path: 'hop1-res.json', sha256: null },
+        kind: 'document',
+        role: '一跳分析',
+        provenance: 'verified_derived',
+        audit_layer: {
+          mode: 'verified_analysis',
+          analysis_artifacts: ['hop1-res.json'],
+          derived_from_sources: ['src-legacy-sum'],
+          upstream_source_index: { path: '../hop0/source-index.json' },
+        },
+        coverage: { status: 'full' },
+      }],
+      blind_spots: [],
+    }, null, 2), 'utf8');
+    const hop2Idx = join(hop2, 'source-index.json');
+    writeFileSync(hop2Idx, JSON.stringify({
+      contract_version: 'source-index/3.0.0',
+      source_root: '.',
+      index_sha256: null,
+      sources: [{
+        source_id: 'va-hop2',
+        origin: { path: 'hop2-res.json', sha256: null },
+        kind: 'document',
+        role: '二跳分析',
+        provenance: 'verified_derived',
+        audit_layer: {
+          mode: 'verified_analysis',
+          analysis_artifacts: ['hop2-res.json'],
+          derived_from_sources: ['va-hop1'],
+          upstream_source_index: '../hop1/source-index.json',
+        },
+        coverage: { status: 'full' },
+      }],
+      blind_spots: [],
+    }, null, 2), 'utf8');
+    const hop2Draft = join(hop2, 'draft.md');
+    writeFileSync(hop2Draft, '深层结论数值 6543 台。\n', 'utf8');
+    const hop2Res = await runFactCheck(['surface', hop2Draft, '--source-index', hop2Idx]);
+    assert.equal(hop2Res.code, 0);
+    assert.deepEqual(
+      (hop2Res.out?.unmatched_in_sources || []).map((u) => u.surface),
+      ['6543'],
+      '2-hop recursive taint from legacy 2.1.0 summary MUST exclude hop2 verified_analysis numbers',
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Slice 6.4 (Ticket #03): README & architecture document scripts/api.mjs ESM seam and entire package has zero forbidden glossary terms', async () => {
+  const skillRoot = resolve(HERE, '..');
+  const readmeText = readFileSync(join(skillRoot, 'README.md'), 'utf8');
+  const archText = readFileSync(join(skillRoot, 'references', 'architecture.md'), 'utf8');
+
+  // 1. In-process ESM interface documented in README directory tree & architecture module/seam tables
+  assert.match(readmeText, /api\.mjs/, 'README.md directory structure must document scripts/api.mjs');
+  assert.match(archText, /scripts\/api\.mjs/, 'references/architecture.md must document scripts/api.mjs');
+  assert.match(archText, /runFactCheck/, 'references/architecture.md must document runFactCheck ESM entry');
+
+  // 2. CLI --help and retired contract error output must not emit forbidden terms
+  const helpRes = await runFactCheck(['--help']);
+  assert.equal(helpRes.code, 0);
+
+  // Build forbidden list programmatically so this file itself never contains literal forbidden tokens if scanned
+  const forbiddenTerms = [
+    ['四条', '护', '栏'].join(''),
+    ['护', '栏'].join(''),
+    ['闸', '门'].join(''),
+    ['防', '线'].join(''),
+    ['围', '栏'].join(''),
+    ['软', '警告'].join(''),
+    ['建议', '检查'].join(''),
+    ['账', '本'].join(''),
+    ['账', '目'].join(''),
+    ['审计', '底账'].join(''),
+    ['审计', '副本'].join(''),
+    ['原件', '替代品'].join(''),
+    ['来源', '索引'].join(''),
+    ['源', '索引'].join(''),
+    ['资料', '目录'].join(''),
+    ['引用', '清单'].join(''),
+    ['工作', '稿'].join(''),
+    ['带锚点', '稿'].join(''),
+    ['Storyline ', '工作台'].join(''),
+    ['核查', '工作台'].join(''),
+    ['文字', '工作台'].join(''),
+    ['编码', '语料'].join(''),
+  ];
+
+  const walkFiles = (dirPath) => {
+    const out = [];
+    for (const ent of readdirSync(dirPath, { withFileTypes: true })) {
+      if (ent.name.startsWith('.')) continue;
+      const full = join(dirPath, ent.name);
+      if (ent.isDirectory()) out.push(...walkFiles(full));
+      else if (ent.isFile()) out.push(full);
+    }
+    return out;
+  };
+
+  const violations = [];
+  for (const filePath of walkFiles(skillRoot)) {
+    const rel = filePath.slice(skillRoot.length + 1).split('\\').join('/');
+    const text = readFileSync(filePath, 'utf8');
+    const lines = text.split('\n');
+    lines.forEach((line, idx) => {
+      if (rel === 'GLOSSARY.md' && line.trimStart().startsWith('_Avoid_:')) return;
+      for (const badTerm of forbiddenTerms) {
+        if (line.includes(badTerm)) {
+          violations.push(`${rel}:${idx + 1} [${badTerm}] ${line.trim()}`);
+        }
+      }
+    });
+  }
+
+  assert.deepEqual(
+    violations,
+    [],
+    `Found forbidden glossary terms in planners-fact-check:\n${violations.slice(0, 25).join('\n')}`,
+  );
+});
+
+test('Slice 6.5 (Code Review): same-ledger verified_analysis with dangling derived_from_sources is excluded from surface pool', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fc-same-ledger-dangling-'));
+  try {
+    mkdirSync(join(dir, 'raw'), { recursive: true });
+    writeFileSync(join(dir, 'report.md'), '汇总数字 7391 台。\n', 'utf8');
+    writeFileSync(join(dir, 'results.json'), '{"sales":7391}', 'utf8');
+    const repSha = (await runFactCheck(['surface', join(dir, 'report.md')])).out.artifact.sha256;
+    const idxPath = join(dir, 'source-index.json');
+    const doc = {
+      contract_version: 'source-index/3.0.0',
+      source_root: 'raw',
+      index_sha256: null,
+      sources: [{
+        source_id: 'va-dangling',
+        origin: { path: '../report.md', sha256: repSha },
+        kind: 'document',
+        role: '悬挂血统分析',
+        provenance: 'verified_derived',
+        audit_layer: {
+          mode: 'verified_analysis',
+          method: 'test-box/v1',
+          analysis_artifacts: ['results.json'],
+          derived_from_sources: ['nonexistent-src'],
+        },
+        coverage: { status: 'full' },
+      }],
+      blind_spots: [],
+    };
+    doc.index_sha256 = computeIndexSha256(doc);
+    writeFileSync(idxPath, JSON.stringify(doc, null, 2), 'utf8');
+
+    const mdPath = join(dir, 'deck.md');
+    writeFileSync(mdPath, '结论 7391 台。\n', 'utf8');
+    const surf = await runFactCheck(['surface', mdPath, '--source-index', idxPath]);
+    assert.equal(surf.code, 0, `${surf.stderr} ${surf.stdout}`);
+    assert.deepEqual(
+      (surf.out?.unmatched_in_sources || []).map((u) => u.surface),
+      ['7391'],
+      'same-ledger verified_analysis with missing derived_from_sources MUST NOT pass pre-scan as eligible',
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
