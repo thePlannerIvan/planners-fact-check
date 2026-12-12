@@ -1,9 +1,14 @@
 /**
+ * AUTO-GENERATED FROM SHARED PRIMITIVE — DO NOT EDIT DIRECTLY.
+ * Canonical source in skills library: _shared/primitives/json-hash.mjs (sync via _maintenance/sync-shared-primitives.mjs)
  * ADR-0019 Sibling Sync Pair [json-hash]:
  *   - 00-system/planners-fact-check/scripts/lib/json-hash.mjs
  *   - 01-data-analysis/planners-quali-box/scripts/lib/json-hash.mjs
  *   - 01-data-analysis/planners-quanti-box/scripts/lib/json-hash.mjs
  * Cross-repo parity test: _maintenance/test_shared_primitives_parity.mjs
+ */
+/**
+ * 规范化 JSON（键排序、忽略 undefined、无空白）、分块/流式 SHA-256 与 8KB 二进制文件头探针共享原语。
  */
 import { createHash } from 'node:crypto';
 import { closeSync, createReadStream, openSync, readSync } from 'node:fs';
@@ -24,7 +29,7 @@ export function canonical(value) {
   return JSON.stringify(value);
 }
 
-export const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
+export const sha256 = (bufOrStr) => createHash('sha256').update(bufOrStr).digest('hex');
 
 /**
  * 流式 SHA-256（基于 fs.createReadStream），避免一次性把大文件读入内存。
@@ -40,7 +45,7 @@ export function sha256FileStream(filePath) {
 }
 
 /**
- * 同步分块 SHA-256（64KB 缓冲循环），用于极少数需要同步签名的场景。
+ * 同步分块 SHA-256（64KB 缓冲循环），用于需要同步签名的场景。
  */
 export function sha256File(filePath) {
   const hash = createHash('sha256');
