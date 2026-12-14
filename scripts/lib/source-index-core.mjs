@@ -1,27 +1,21 @@
 /**
- * 来源台账（source-index/3.0.0，只读兼容 2.1.0 / 2.0.0）核心深模块：
- * 校验、写入、批量原子登记与 verified_analysis 分析层血统继承。
+ * 来源台账（source-index/4.0.0 薄内核）核心深模块：
+ * 严格单版本校验、开放 meta、通用 audit_layer.artifacts[] 完整性、精简 CLI 原子写入与 verified_analysis 血统继承。
  */
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { dirname, relative, resolve } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteFile, withFileLock } from './atomic-io.mjs';
-import { CliExit, cliFail, parseJsonFlag, parseStrictArgs, strFlag } from './cli-args.mjs';
+import { CliExit, cliFail, listFlag, parseStrictArgs, strFlag } from './cli-args.mjs';
 import { computeIndexSha256, isBlank, sha256FileStream } from './json-hash.mjs';
 import { loadSchemaCached, validateSchema } from './schema-validate.mjs';
+import { EXTRACT_HELP, runExtractCommand } from './extract-core.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const SOURCE_INDEX_SCHEMA_PATH = resolve(HERE, '..', '..', 'contracts', 'source-index.schema.json');
 
-export const CURRENT_CONTRACT_VERSION = 'source-index/3.0.0';
-export const VALID_KINDS = new Set(['document', 'workbook', 'corpus', 'image', 'media', 'other']);
+export const CURRENT_CONTRACT_VERSION = 'source-index/4.0.0';
 export const VALID_PROVENANCES = new Set(['source', 'verified_derived', 'unverified_summary']);
-export const LEGACY_PROVENANCE_MAP = Object.freeze({
-  primary: 'source',
-  secondary: 'source',
-  press: 'source',
-  summary: 'unverified_summary',
-});
 export const PROVENANCE_RANK = Object.freeze({
   source: 3,
   verified_derived: 2,
@@ -35,27 +29,103 @@ export const VALID_MODES = new Set([
   'verified_analysis',
 ]);
 export const VALID_COVERAGES = new Set(['full', 'partial', 'sampled', 'excluded', 'unread']);
-export const REPAIR_ARTIFACT_ROLES = Object.freeze({
-  WORKING_FILE: 'repaired_working_file',
-  SCRIPT: 'repair_script',
-  LOG: 'repair_log',
-});
-export const REPAIR_ANCHOR_KINDS = Object.freeze({
-  WORKING_FILE: 'repaired-working-file',
-  SCRIPT: 'repair-script',
-  LOG: 'repair-log',
-});
-const REPAIR_ROLE_SET = new Set(Object.values(REPAIR_ARTIFACT_ROLES));
-const REPAIR_ANCHOR_SET = new Set(Object.values(REPAIR_ANCHOR_KINDS));
 const SHA256_RE = /^[a-f0-9]{64}$/;
+const WIN_ABS_PATH_RE = /^(?:[A-Za-z]:[\\/]|\\\\)/;
 export const SAFE_SOURCE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
-function safeRealpath(p) {
-  try {
-    return realpathSync(p);
-  } catch {
-    return resolve(p);
+function isFilesystemRoot(p) {
+  const r = resolve(p);
+  return dirname(r) === r;
+}
+
+export function canonicalResolve(targetPath, maxHops = 20) {
+  let cur = resolve(targetPath);
+  for (let hop = 0; hop < maxHops; hop += 1) {
+    try {
+      return realpathSync(cur);
+    } catch {
+      try {
+        const lst = lstatSync(cur);
+        if (lst.isSymbolicLink()) {
+          cur = resolve(dirname(cur), readlinkSync(cur));
+          continue;
+        }
+      } catch {
+        // cur does not exist; walk upward to nearest existing ancestor
+      }
+      const tail = [];
+      let probe = cur;
+      let redirected = false;
+      while (true) {
+        const parent = dirname(probe);
+        if (parent === probe) return cur;
+        const segment = probe.slice(parent.length + (parent.endsWith(sep) ? 0 : 1));
+        tail.unshift(segment);
+        probe = parent;
+        try {
+          const resolvedAncestor = realpathSync(probe);
+          return join(resolvedAncestor, ...tail);
+        } catch {
+          try {
+            const lst = lstatSync(probe);
+            if (lst.isSymbolicLink()) {
+              cur = join(resolve(dirname(probe), readlinkSync(probe)), ...tail);
+              redirected = true;
+              break;
+            }
+          } catch {
+            // keep climbing
+          }
+        }
+      }
+      if (!redirected) return cur;
+    }
   }
+  return resolve(cur);
+}
+
+export function isPathWithin(targetCanonical, rootCanonical) {
+  const rel = relative(rootCanonical, targetCanonical);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith('../') && !isAbsolute(rel));
+}
+
+function getPermittedArtifactRoots(indexDir, sourceRoot, auditLayer) {
+  const roots = [];
+  const canonIdx = canonicalResolve(indexDir);
+  if (!isFilesystemRoot(canonIdx)) roots.push(canonIdx);
+  if (sourceRoot) {
+    const canonSrc = canonicalResolve(sourceRoot);
+    if (!isFilesystemRoot(canonSrc) && !roots.includes(canonSrc)) {
+      roots.push(canonSrc);
+    }
+  }
+  if (auditLayer?.mode === 'verified_analysis' && auditLayer?.upstream_source_index?.path) {
+    const upPath = auditLayer.upstream_source_index.path;
+    if (typeof upPath === 'string' && !upPath.includes('\0') && !isBlank(upPath)) {
+      const upDir = canonicalResolve(dirname(resolve(indexDir, upPath)));
+      if (!isFilesystemRoot(upDir) && !roots.includes(upDir)) roots.push(upDir);
+    }
+  }
+  return roots;
+}
+
+function validateArtifactPath(rawPath, indexDir, permittedRoots) {
+  if (typeof rawPath !== 'string' || isBlank(rawPath)) {
+    return { ok: false, reason: '关联产物路径不能为空' };
+  }
+  if (rawPath.includes('\0')) {
+    return { ok: false, reason: '关联产物路径禁止包含 NUL 字节' };
+  }
+  if (rawPath.startsWith('/') || rawPath.startsWith('\\') || WIN_ABS_PATH_RE.test(rawPath) || isAbsolute(rawPath)) {
+    return { ok: false, reason: `关联产物必须使用相对路径，禁止绝对路径：${rawPath}` };
+  }
+  const absPath = resolve(indexDir, rawPath);
+  const canonPath = canonicalResolve(absPath);
+  const contained = permittedRoots.some((root) => isPathWithin(canonPath, root));
+  if (!contained) {
+    return { ok: false, reason: `关联产物相对路径越界逃逸允许根目录：${rawPath}` };
+  }
+  return { ok: true, absPath, canonPath };
 }
 
 export function isValidSourceId(id) {
@@ -66,32 +136,18 @@ export function isSkippedCoverage(status) {
   return status === 'unread' || status === 'excluded';
 }
 
-export function normalizeProvenance(prov, { isVerifiedAnalysis = false } = {}) {
-  if (typeof prov !== 'string') return { value: null, deprecated: false };
-  if (VALID_PROVENANCES.has(prov)) return { value: prov, deprecated: false };
-  if (Object.prototype.hasOwnProperty.call(LEGACY_PROVENANCE_MAP, prov)) {
-    const mapped = LEGACY_PROVENANCE_MAP[prov];
-    if (isVerifiedAnalysis && mapped === 'source') {
-      return { value: 'verified_derived', deprecated: true };
-    }
-    return { value: mapped, deprecated: true };
-  }
-  return { value: null, deprecated: false };
-}
-
 /**
  * 血统式最差兜底上限（weakest-link）：
- * - 任一上游为 unverified_summary（含旧枚举 summary）→ 一律降级为 unverified_summary（绝不混源洗白）；
+ * - 任一上游为 unverified_summary → 一律降级为 unverified_summary（绝不混源洗白）；
  * - 全部上游为合法 source / verified_derived → 派生分析最高可签发 verified_derived（永不冒充原始 source）；
  * - 空列表或含非法值 → null。
  */
 export function computeProvenanceCeiling(provenances) {
   let hasValid = false;
   for (const raw of provenances || []) {
-    const { value } = normalizeProvenance(raw);
-    if (!value) return null;
+    if (typeof raw !== 'string' || !VALID_PROVENANCES.has(raw)) return null;
     hasValid = true;
-    if (value === 'unverified_summary') return 'unverified_summary';
+    if (raw === 'unverified_summary') return 'unverified_summary';
   }
   return hasValid ? 'verified_derived' : null;
 }
@@ -101,25 +157,8 @@ function toPosixRelative(fromDir, toAbs) {
   return rel || '.';
 }
 
-function normalizeArtifactSpec(item) {
-  if (typeof item === 'string') return { path: item, sha256: null, role: null };
-  if (item && typeof item === 'object' && !Array.isArray(item)) {
-    return {
-      path: item.path,
-      sha256: item.sha256 ?? null,
-      role: item.role ?? null,
-    };
-  }
-  return null;
-}
-
-function normalizeUpstreamIndexRef(ref) {
-  if (!ref) return null;
-  if (typeof ref === 'string') return { path: ref, index_sha256: null };
-  if (typeof ref === 'object' && !Array.isArray(ref) && typeof ref.path === 'string') {
-    return { path: ref.path, index_sha256: ref.index_sha256 ?? null };
-  }
-  return null;
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 }
 
 export const LEDGER_HELP = `用法：
@@ -127,68 +166,59 @@ export const LEDGER_HELP = `用法：
   node fact-check.mjs ledger <子命令> --help
 
 子命令：
-  init             初始化 source-index/3.0.0 骨架
-  register         登记或更新单个来源条目
-  register-batch   通过 JSON 数组批量原子登记来源条目（--batch-file 或 stdin）
+  init             初始化 source-index/4.0.0 薄内核骨架
+  register         登记或更新来源条目（高频平铺参数，或规范 --json <file> / --json-stdin 单条/数组原子写入）
+  remove           按 --id 原子移除过时来源条目（阻断仍被 verified_analysis 引用的上游）
   blind-spot       记录或更新研究盲区（blind_spots[].gap_scope）
+  extract          按需抽取 PDF / Office 二进制文档纯文本核查底稿（audit_companion）
   import-analysis  导入分析箱产出的 verified_analysis 清单（按最差兜底继承 provenance 上限并递归继承全部盲区）
-  stamp            校验台账并写入规范化 index_sha256
-  validate         校验台账契约与文件指纹（可选 --strict-files / --stamp / --text）
+  validate         校验 source-index/4.0.0 契约、关联产物与文件指纹（可选 --strict-files / --stamp / --text）
 `;
 
 export const LEDGER_SUBCOMMAND_HELP = {
   init: `用法：node fact-check.mjs ledger init <source-index.json> --source-root <dir>
 
-初始化空白 source-index/3.0.0 台账并绑定相对 source_root。
+初始化空白 source-index/4.0.0 台账并绑定相对 source_root。
 `,
-  register: `用法：node fact-check.mjs ledger register <source-index.json> --id <source_id> --path <rel> --kind <kind> --role <str> --provenance <source|verified_derived|unverified_summary> [选项]
+  register: `用法：
+  node fact-check.mjs ledger register <source-index.json> --id <source_id> --path <rel> --provenance <source|verified_derived|unverified_summary> [选项]
+  node fact-check.mjs ledger register <source-index.json> (--json <file> | --json-stdin) [--stamp] [--strict-files]
 
-选项：
-  --coverage <full|partial|sampled|excluded|unread>
-  --read-scope <str>            已读/已覆盖范围（写入 coverage.read_scope）
+平铺参数（高频单文件登记）：
+  --id <source_id>              全局唯一来源标识
+  --path <rel>                  相对 source_root 的文件路径
+  --provenance <level>          source | verified_derived | unverified_summary（非 unread/excluded 必填）
+  --coverage <status>           full | partial | sampled | excluded | unread（默认 full）
+  --read-scope <str>            已读/已覆盖范围（coverage 为 partial/sampled 必填）
   --gap-scope <str>             未读缺口范围（写入 blind_spots[].gap_scope，绝不从 --read-scope 抄写）
   --reason <str>                未读全、排除或未读原因
-  --impact <str>                信息不全会让哪些判断不成立（别名 --impact-if-incomplete）
-  --mode <source_file|audit_companion|normalized_table|normalized_corpus|verified_analysis>
-  --audit-path <rel>            派生审计层相对路径
-  --audit-method <str>          提取/转换/分析方法
-  --anchor-marks <str>          派生文本锚标记
-  --snapshot-sha256 <hex>       上游已确认快照哈希
-  --derived-from-sha256 <hex>   派生层绑定原文件哈希
-  --analysis-artifacts <json>   分析或修复溯源产物列表（verified_analysis 或 normalized_table/normalized_corpus，相对路径或 {path,sha256,role} 对象数组）
-  --derived-from-sources <json> verified_analysis 上游 source_id 数组
-  --upstream-source-index <rel> verified_analysis 引用的上游 source-index.json 相对路径
-  --url <str>                   可选：原始网络链接（写入 origin.url）
-  --acquisition <json>          可选：采集元信息对象（accessed_at / published_at / publisher / method / license）
-  --evidence-role <str>         可选：证据角色悬挂位
-  --analysis-unit <str>         分析单位
-  --counts <json>               计数对象（非负整数）
-  --anchors <json>              锚点数组
-  --conflicts <json>            客观事实冲突数组
-  --notes <str>                 备注
-  --stamp                       写入前全量校验并盖章 index_sha256
-  --strict-files                校验时缺失源文件视为硬错误
-`,
-  'register-batch': `用法：node fact-check.mjs ledger register-batch <source-index.json> [--batch-file <path>] [--stamp] [--strict-files]
+  --impact <str>                信息不全会让哪些判断不成立
 
-从 --batch-file 或标准输入读取 JSON 对象数组，原子校验全量条目并批量写入。
+规范 JSON 输入（复杂 audit_layer / artifacts / meta / replaces / 多条原子事务）：
+  --json <file>                 读取单个规范 source-index/4.0.0 条目对象或对象数组
+  --json-stdin                  从标准输入读取单个规范条目对象或对象数组
+
+通用开关：
+  --stamp                       写入前全量校验并盖章 index_sha256
+  --strict-files                校验时缺失文件或关联产物视为硬错误
+`,
+  remove: `用法：node fact-check.mjs ledger remove <source-index.json> --id <source_id>... [--stamp] [--strict-files]
+
+原子移除指定的 source_id 条目（并清理其专属盲区）；若目标仍被剩余 verified_analysis 条目引用则拒绝移除。
 `,
   'blind-spot': `用法：node fact-check.mjs ledger blind-spot <source-index.json> [--source-id <id>] --gap-scope <str> --reason <str> --impact <str> [--stamp] [--strict-files]
 
 新增或按 (source_id, gap_scope) 覆盖更新一条盲区说明。
 `,
-  'import-analysis': `用法：node fact-check.mjs ledger import-analysis <source-index.json> (--manifest <verified-analysis.json> | --from-analysis <run-dir>) [--id <source_id>] [--provenance <level>] [--role <str>] [--stamp] [--strict-files]
+  extract: EXTRACT_HELP,
+  'import-analysis': `用法：node fact-check.mjs ledger import-analysis <source-index.json> (--manifest <verified-analysis.json> | --from-analysis <run-dir>) [--id <source_id>] [--provenance <level>] [--stamp] [--strict-files]
 
 从分析箱运行目录或 verified-analysis.json 清单导入一等 verified_analysis 来源条目，
-自动计算并校核上游 provenance 上限、固定产物哈希并继承全部上游 blind_spots[]。
-`,
-  stamp: `用法：node fact-check.mjs ledger stamp <source-index.json> [--strict-files] [--text]
-
-重新校验台账并将规范化 index_sha256 写回索引文件。
+自动计算并校核上游 provenance 上限、固定关联产物哈希并继承全部上游 blind_spots[]。
 `,
   validate: `用法：node fact-check.mjs ledger validate <source-index.json> [--text] [--strict-files] [--stamp]
 
-校验 source-index/3.0.0（及只读兼容 2.1.0 / 2.0.0）结构、血统来源等级、盲区配齐、verified_analysis 递归继承与文件指纹。
+校验 source-index/4.0.0 结构、血统来源等级、盲区配齐、通用关联产物完整性、verified_analysis 递归继承与文件指纹；传入 --stamp 同步写回规范化 index_sha256。
 `,
 };
 
@@ -198,9 +228,6 @@ async function checkOrigin(root, source, where, strictFiles, err, warn) {
     if (!skipped) err('origin_hash_required', `${where} coverage.status=${source.coverage?.status} 必须给 origin.sha256`);
   } else if (!SHA256_RE.test(source.origin.sha256)) {
     err('origin_sha256', `${where} origin.sha256 必须是 64 位小写十六进制`);
-  }
-  if (isBlank(source.role) && !skipped) {
-    err('role_required', `${where} 读过的来源必须写 role（这份材料在项目里干什么用）`);
   }
   if (skipped) return;
 
@@ -219,12 +246,52 @@ async function checkOrigin(root, source, where, strictFiles, err, warn) {
   }
 }
 
+async function checkAttachedArtifacts(indexDir, sourceRoot, source, where, { strictFiles }, err, warn) {
+  const al = source.audit_layer;
+  if (!Array.isArray(al?.artifacts) || al.artifacts.length === 0) return;
+
+  const requireFileOnDisk = strictFiles || al.mode === 'verified_analysis';
+  const permittedRoots = getPermittedArtifactRoots(indexDir, sourceRoot, al);
+
+  for (let i = 0; i < al.artifacts.length; i += 1) {
+    const art = al.artifacts[i];
+    if (!isPlainObject(art)) {
+      err('artifact_path_invalid', `${where} audit_layer.artifacts[${i}] 必须是规范对象`);
+      continue;
+    }
+    const pathCheck = validateArtifactPath(art.path, indexDir, permittedRoots);
+    if (!pathCheck.ok) {
+      err('artifact_path_invalid', `${where} audit_layer.artifacts[${i}] ${pathCheck.reason}`);
+      continue;
+    }
+    const { absPath } = pathCheck;
+    const isRegularFile = existsSync(absPath) && statSync(absPath).isFile();
+    if (!isRegularFile) {
+      const msg = `${where} 关联产物不存在或不是普通文件：${art.path}${requireFileOnDisk ? '' : '（离线校验？）'}`;
+      if (requireFileOnDisk) err('artifact_missing', msg);
+      else warn('artifact_missing', msg);
+      continue;
+    }
+    if (art.non_empty === true && isBlank(readFileSync(absPath, 'utf8'))) {
+      err('artifact_empty', `${where} 关联产物声明 non_empty=true 但文件为空或仅含空白：${art.path}`);
+    }
+    if (!SHA256_RE.test(String(art.sha256 ?? ''))) {
+      err('artifact_hash_mismatch', `${where} 关联产物缺少合法 64 位 SHA-256：${art.path}`);
+      continue;
+    }
+    const diskSha = await sha256FileStream(absPath);
+    if (diskSha !== art.sha256) {
+      err('artifact_hash_mismatch', `${where} 关联产物 sha256 与磁盘文件不一致：${art.path}`);
+    }
+  }
+}
+
 function blindSpotBodyKey(bs) {
-  return JSON.stringify([bs.gap_scope ?? bs.scope ?? '', bs.reason ?? '', bs.impact ?? '']);
+  return JSON.stringify([bs.gap_scope ?? '', bs.reason ?? '', bs.impact ?? '']);
 }
 
 function addUniqueBlindSpot(targetList, seenKeys, bs) {
-  const scope = bs.gap_scope ?? bs.scope;
+  const scope = bs.gap_scope;
   const key = JSON.stringify([bs.source_id ?? null, scope ?? '', bs.reason ?? '', bs.impact ?? '']);
   if (seenKeys.has(key)) return;
   seenKeys.add(key);
@@ -261,6 +328,13 @@ async function collectLineageRecursive({
       err('verified_analysis_cycle', `${originWhere} upstream_source_index 嵌套过深或存在环`);
       return;
     }
+    if (targetDoc?.contract_version !== CURRENT_CONTRACT_VERSION) {
+      err(
+        'verified_analysis_upstream_index_invalid',
+        `${originWhere} 上游来源台账契约版本不受支持（${JSON.stringify(targetDoc?.contract_version)}）；仅支持 ${CURRENT_CONTRACT_VERSION}`,
+      );
+      return;
+    }
     const targetById = new Map((targetDoc.sources || []).map((s) => [s.source_id, s]));
     const requestedSet = new Set(sourceIds);
 
@@ -291,14 +365,17 @@ async function collectLineageRecursive({
         );
         continue;
       }
-      const { value: normUpProv } = normalizeProvenance(upSrc.provenance, {
-        isVerifiedAnalysis: upSrc.audit_layer?.mode === 'verified_analysis',
-      });
-      if (normUpProv) {
-        upstreamProvs.push(normUpProv);
+      const upIsVa = upSrc.audit_layer?.mode === 'verified_analysis';
+      if (typeof upSrc.provenance === 'string' && VALID_PROVENANCES.has(upSrc.provenance) && (!upIsVa || upSrc.provenance !== 'source')) {
+        upstreamProvs.push(upSrc.provenance);
+      } else {
+        err(
+          'verified_analysis_upstream_provenance_invalid',
+          `${originWhere} 上游来源 ${upId} 的 provenance 不合法：${JSON.stringify(upSrc.provenance)}`,
+        );
       }
 
-      if (upSrc.audit_layer?.mode === 'verified_analysis') {
+      if (upIsVa) {
         if (Array.isArray(upSrc.audit_layer.upstream_blind_spots)) {
           for (const bs of upSrc.audit_layer.upstream_blind_spots) {
             addUniqueBlindSpot(requiredBlindSpots, seenBlindSpotKeys, bs);
@@ -307,18 +384,25 @@ async function collectLineageRecursive({
         }
         if (Array.isArray(upSrc.audit_layer.upstream_provenance)) {
           for (const p of upSrc.audit_layer.upstream_provenance) {
-            const { value: np } = normalizeProvenance(p);
-            if (np) upstreamProvs.push(np);
+            if (typeof p === 'string' && VALID_PROVENANCES.has(p)) upstreamProvs.push(p);
+            else {
+              err(
+                'invalid_provenance_enum',
+                `${originWhere} 上游来源 ${upId} 的 upstream_provenance 含非法枚举：${JSON.stringify(p)}`,
+              );
+            }
           }
         }
 
-        const nextRef = normalizeUpstreamIndexRef(upSrc.audit_layer.upstream_source_index);
+        const nextRef = isPlainObject(upSrc.audit_layer.upstream_source_index)
+          ? upSrc.audit_layer.upstream_source_index
+          : null;
         const nextSources = Array.isArray(upSrc.audit_layer.derived_from_sources)
           ? upSrc.audit_layer.derived_from_sources
           : [];
         activeNodes.add(nodeKey);
         try {
-          if (nextRef) {
+          if (nextRef && typeof nextRef.path === 'string') {
             const absNext = resolve(targetDir, nextRef.path);
             if (!existsSync(absNext) || !statSync(absNext).isFile()) {
               err('verified_analysis_upstream_index_missing', `${originWhere} 上游来源台账不存在：${nextRef.path}`);
@@ -380,13 +464,120 @@ async function collectLineageRecursive({
   await walk(startDoc, startDir, startLedgerKey, startSourceIds, depth);
 }
 
+/**
+ * 基于权威递归血统遍历（collectLineageRecursive）判定 verified_analysis 条目是否具备进入预扫数字池的资格：
+ * 覆盖同台账与跨项目多跳 upstream_source_index、环检测、菱形 DAG、未读/排除上游与最差兜底 unverified_summary 拦截。
+ */
+export async function inspectVerifiedAnalysisUpstream(rootDoc, rootIdxAbs, rootSource) {
+  const absRoot = resolve(rootIdxAbs);
+  const rootDir = dirname(absRoot);
+  const al = rootSource?.audit_layer;
+  const derivedIds = Array.isArray(al?.derived_from_sources) ? al.derived_from_sources : [];
+  if (derivedIds.length === 0 || rootSource?.provenance === 'source') {
+    return { eligible: false, reason: 'verified_analysis_upstream_unavailable' };
+  }
+
+  const upstreamProvs = [];
+  const errors = [];
+  const err = (code, message) => errors.push({ code, message });
+
+  if (Array.isArray(al?.upstream_provenance)) {
+    for (const p of al.upstream_provenance) {
+      if (typeof p === 'string' && VALID_PROVENANCES.has(p)) upstreamProvs.push(p);
+      else err('invalid_provenance_enum', `upstream_provenance 含非法枚举：${JSON.stringify(p)}`);
+    }
+  }
+
+  const upRef = isPlainObject(al?.upstream_source_index) && typeof al.upstream_source_index.path === 'string'
+    ? al.upstream_source_index
+    : null;
+  const activeNodes = new Set([`${absRoot}#${rootSource.source_id}`]);
+  const visitedNodes = new Set();
+  const ancestors = new Set([absRoot]);
+  const requiredBlindSpots = [];
+  const seenBlindSpotKeys = new Set();
+  const transitiveUpstreamIds = new Set();
+
+  if (upRef) {
+    const absUp = resolve(rootDir, upRef.path);
+    if (ancestors.has(absUp) || !existsSync(absUp) || !statSync(absUp).isFile()) {
+      return { eligible: false, reason: 'verified_analysis_upstream_unavailable' };
+    }
+    let upDoc;
+    try {
+      upDoc = JSON.parse(readFileSync(absUp, 'utf8'));
+    } catch {
+      return { eligible: false, reason: 'verified_analysis_upstream_unavailable' };
+    }
+    if (!upDoc || upDoc.contract_version !== CURRENT_CONTRACT_VERSION || !Array.isArray(upDoc.sources)) {
+      return { eligible: false, reason: 'verified_analysis_upstream_unavailable' };
+    }
+    if (upRef.index_sha256) {
+      if (upDoc.index_sha256 !== upRef.index_sha256 || computeIndexSha256(upDoc) !== upRef.index_sha256) {
+        return { eligible: false, reason: 'verified_analysis_upstream_unavailable' };
+      }
+    }
+    ancestors.add(absUp);
+    await collectLineageRecursive({
+      startDoc: upDoc,
+      startDir: dirname(absUp),
+      startLedgerKey: absUp,
+      startSourceIds: derivedIds,
+      originWhere: `surface(${rootSource.source_id})`,
+      strictFiles: false,
+      depth: 1,
+      ancestors,
+      activeNodes,
+      visitedNodes,
+      upstreamProvs,
+      requiredBlindSpots,
+      seenBlindSpotKeys,
+      transitiveUpstreamIds,
+      validateUpstreams: false,
+      err,
+    });
+  } else {
+    await collectLineageRecursive({
+      startDoc: rootDoc,
+      startDir: rootDir,
+      startLedgerKey: absRoot,
+      startSourceIds: derivedIds,
+      originWhere: `surface(${rootSource.source_id})`,
+      strictFiles: false,
+      depth: 1,
+      ancestors,
+      activeNodes,
+      visitedNodes,
+      upstreamProvs,
+      requiredBlindSpots,
+      seenBlindSpotKeys,
+      transitiveUpstreamIds,
+      validateUpstreams: false,
+      err,
+    });
+  }
+
+  const hasSkippedUp = errors.some((e) => e.code === 'verified_analysis_skipped_upstream');
+  const hasUnavailableUp = errors.some((e) => e.code !== 'verified_analysis_skipped_upstream');
+  if (hasUnavailableUp) {
+    return { eligible: false, reason: 'verified_analysis_upstream_unavailable' };
+  }
+  if (hasSkippedUp) {
+    return { eligible: false, reason: 'verified_analysis_skipped_upstream' };
+  }
+  if (upstreamProvs.length > 0 && computeProvenanceCeiling(upstreamProvs) === 'unverified_summary') {
+    return { eligible: false, reason: 'unverified_summary_provenance' };
+  }
+  return { eligible: true, reason: null };
+}
+
 async function checkVerifiedAnalysisLayer(
   doc,
   indexDir,
   source,
   where,
   sourcesById,
-  { strictFiles, depth, absPath, ancestors, upstreamSourceIds, checkBlindSpots = true },
+  { strictFiles, sourceRoot, depth, absPath, ancestors, upstreamSourceIds, checkBlindSpots = true },
   err,
   warn,
 ) {
@@ -401,22 +592,10 @@ async function checkVerifiedAnalysisLayer(
   }
   if (isBlank(al.method)) warn('audit_layer_method_absent', `${where} verified_analysis 没记 method（分析箱标识）`);
 
-  if (!Array.isArray(al.analysis_artifacts) || al.analysis_artifacts.length === 0) {
-    err('verified_analysis_artifacts_required', `${where} mode=verified_analysis 必须提供非空 analysis_artifacts`);
+  if (!Array.isArray(al.artifacts) || al.artifacts.length === 0) {
+    err('verified_analysis_artifacts_required', `${where} mode=verified_analysis 必须提供非空 audit_layer.artifacts`);
   } else {
-    for (let i = 0; i < al.analysis_artifacts.length; i += 1) {
-      const art = normalizeArtifactSpec(al.analysis_artifacts[i]);
-      if (!art || isBlank(art.path)) {
-        err('verified_analysis_artifact_missing', `${where} analysis_artifacts[${i}] 缺少有效 path`);
-        continue;
-      }
-      const absArt = resolve(indexDir, art.path);
-      if (!existsSync(absArt) || !statSync(absArt).isFile()) {
-        err('verified_analysis_artifact_missing', `${where} 分析产物不存在：${art.path}`);
-      } else if (art.sha256 && (await sha256FileStream(absArt)) !== art.sha256) {
-        err('verified_analysis_artifact_hash_mismatch', `${where} 分析产物 sha256 不一致：${art.path}`);
-      }
-    }
+    await checkAttachedArtifacts(indexDir, sourceRoot, source, where, { strictFiles }, err, warn);
   }
 
   if (!Array.isArray(al.derived_from_sources) || al.derived_from_sources.length === 0) {
@@ -425,7 +604,9 @@ async function checkVerifiedAnalysisLayer(
   }
 
   const currentLedgerKey = absPath ? resolve(absPath) : resolve(indexDir, '__current__');
-  const upRef = normalizeUpstreamIndexRef(al.upstream_source_index);
+  const upRef = isPlainObject(al.upstream_source_index) && typeof al.upstream_source_index.path === 'string'
+    ? al.upstream_source_index
+    : null;
   if (!upRef && al.derived_from_sources.includes(source.source_id)) {
     err('verified_analysis_cycle', `${where} derived_from_sources 不能引用自身：${source.source_id}`);
     return;
@@ -478,24 +659,26 @@ async function checkVerifiedAnalysisLayer(
             );
           }
         }
-        await collectLineageRecursive({
-          startDoc: upDoc,
-          startDir: dirname(absUp),
-          startLedgerKey: absUp,
-          startSourceIds: al.derived_from_sources,
-          originWhere: where,
-          strictFiles,
-          depth: depth + 1,
-          ancestors: nextAncestors,
-          activeNodes,
-          visitedNodes,
-          upstreamProvs,
-          requiredBlindSpots,
-          seenBlindSpotKeys,
-          transitiveUpstreamIds,
-          validateUpstreams: false,
-          err,
-        });
+        if (upDoc.contract_version === CURRENT_CONTRACT_VERSION) {
+          await collectLineageRecursive({
+            startDoc: upDoc,
+            startDir: dirname(absUp),
+            startLedgerKey: absUp,
+            startSourceIds: al.derived_from_sources,
+            originWhere: where,
+            strictFiles,
+            depth: depth + 1,
+            ancestors: nextAncestors,
+            activeNodes,
+            visitedNodes,
+            upstreamProvs,
+            requiredBlindSpots,
+            seenBlindSpotKeys,
+            transitiveUpstreamIds,
+            validateUpstreams: false,
+            err,
+          });
+        }
       }
     }
   } else {
@@ -522,25 +705,15 @@ async function checkVerifiedAnalysisLayer(
   for (const tid of transitiveUpstreamIds) upstreamSourceIds.add(tid);
 
   if (Array.isArray(al.upstream_provenance) && al.upstream_provenance.length > 0) {
-    const normalizedSnaps = [];
     for (const rawProv of al.upstream_provenance) {
-      const { value, deprecated } = normalizeProvenance(rawProv);
-      if (doc.contract_version === CURRENT_CONTRACT_VERSION && deprecated) {
+      if (!VALID_PROVENANCES.has(rawProv)) {
         err(
           'invalid_provenance_enum',
-          `${where} audit_layer.upstream_provenance 包含已淘汰的 2.1.0 枚举 ${JSON.stringify(rawProv)}；source-index/3.0.0 仅允许 source | verified_derived | unverified_summary`,
+          `${where} audit_layer.upstream_provenance 包含非法枚举 ${JSON.stringify(rawProv)}；仅允许 source | verified_derived | unverified_summary`,
         );
-      } else if (deprecated) {
-        warn(
-          'deprecated_provenance_enum',
-          `${where} audit_layer.upstream_provenance 使用了已弃用枚举 ${JSON.stringify(rawProv)}（已映射为 ${value}），请迁移至 source-index/3.0.0`,
-        );
+      } else {
+        upstreamProvs.push(rawProv);
       }
-      if (value) normalizedSnaps.push(value);
-    }
-    if (normalizedSnaps.length > 0) {
-      // 同时存在快照与实读来源时合并做最差兜底防篡改
-      upstreamProvs.push(...normalizedSnaps);
     }
   }
 
@@ -555,10 +728,9 @@ async function checkVerifiedAnalysisLayer(
   }
 
   const ceiling = computeProvenanceCeiling(upstreamProvs);
-  const { value: effSourceProv } = normalizeProvenance(source.provenance, { isVerifiedAnalysis: true });
   if (!ceiling) {
     err('verified_analysis_no_readable_upstream', `${where} verified_analysis 没有任何已读且具合法 provenance 的上游来源`);
-  } else if (effSourceProv && PROVENANCE_RANK[effSourceProv] > PROVENANCE_RANK[ceiling]) {
+  } else if (source.provenance && VALID_PROVENANCES.has(source.provenance) && PROVENANCE_RANK[source.provenance] > PROVENANCE_RANK[ceiling]) {
     err(
       'verified_analysis_provenance_laundered',
       `${where} provenance=${source.provenance} 超过上游血统上限 ${ceiling}（禁止混源洗白或冒充原始 source）`,
@@ -568,10 +740,9 @@ async function checkVerifiedAnalysisLayer(
   if (checkBlindSpots) {
     const currentBlindSpots = doc.blind_spots || [];
     for (const reqBs of requiredBlindSpots) {
-      const reqScope = reqBs.gap_scope ?? reqBs.scope;
+      const reqScope = reqBs.gap_scope;
       const inherited = currentBlindSpots.some((cur) => {
-        const curScope = cur.gap_scope ?? cur.scope;
-        const sameBody = curScope === reqScope && cur.reason === reqBs.reason && cur.impact === reqBs.impact;
+        const sameBody = cur.gap_scope === reqScope && cur.reason === reqBs.reason && cur.impact === reqBs.impact;
         if (!sameBody) return false;
         return (
           (cur.source_id ?? null) === (reqBs.source_id ?? null)
@@ -589,128 +760,6 @@ async function checkVerifiedAnalysisLayer(
   }
 }
 
-export function hasRepairedLineageSignal(source) {
-  if (!source || typeof source !== 'object') return false;
-  const mode = source.audit_layer?.mode;
-  if (mode !== 'normalized_corpus' && mode !== 'normalized_table') return false;
-  if (Array.isArray(source.audit_layer?.analysis_artifacts) && source.audit_layer.analysis_artifacts.length > 0) {
-    return true;
-  }
-  if (typeof source.audit_layer?.method === 'string' && /repaired_from\s*:/i.test(source.audit_layer.method)) {
-    return true;
-  }
-  if (
-    Array.isArray(source.anchors)
-    && source.anchors.some((a) => a && typeof a === 'object' && REPAIR_ANCHOR_SET.has(a.kind))
-  ) {
-    return true;
-  }
-  return false;
-}
-
-const REPAIR_ROLE_SPECS = Object.freeze([
-  {
-    role: REPAIR_ARTIFACT_ROLES.WORKING_FILE,
-    label: '修复工作文件',
-    missingCode: 'repaired_working_file_missing',
-    hashCode: 'repaired_working_file_hash_mismatch',
-    requireNonEmpty: false,
-    emptyCode: null,
-  },
-  {
-    role: REPAIR_ARTIFACT_ROLES.SCRIPT,
-    label: '修复脚本',
-    missingCode: 'repaired_script_missing',
-    hashCode: 'repaired_script_hash_mismatch',
-    requireNonEmpty: false,
-    emptyCode: null,
-  },
-  {
-    role: REPAIR_ARTIFACT_ROLES.LOG,
-    label: '修复日志 (repair-log.md)',
-    missingCode: 'repaired_log_missing',
-    hashCode: 'repaired_log_hash_mismatch',
-    requireNonEmpty: true,
-    emptyCode: 'repaired_log_empty',
-  },
-]);
-
-async function checkRepairedLineageArtifacts(indexDir, sourceRoot, source, where, { strictFiles }, err, warn) {
-  const al = source.audit_layer;
-  const rawArtifacts = Array.isArray(al?.analysis_artifacts) ? al.analysis_artifacts : [];
-  const normalized = rawArtifacts.map((item) => normalizeArtifactSpec(item));
-
-  if (!strictFiles) {
-    for (let i = 0; i < normalized.length; i += 1) {
-      const art = normalized[i];
-      const spec = REPAIR_ROLE_SPECS.find((r) => r.role === art?.role);
-      const missingCode = spec?.missingCode ?? 'audit_layer_missing';
-      const hashCode = spec?.hashCode ?? 'audit_layer_hash_mismatch';
-      if (!art || isBlank(art.path)) {
-        err(missingCode, `${where} analysis_artifacts[${i}] 缺少有效 path`);
-        continue;
-      }
-      const absArt = resolve(indexDir, art.path);
-      if (!existsSync(absArt) || !statSync(absArt).isFile()) {
-        warn(missingCode, `${where} 修复溯源产物不在磁盘上：${art.path}（离线校验？）`);
-      } else if (art.sha256 && (await sha256FileStream(absArt)) !== art.sha256) {
-        err(hashCode, `${where} 修复溯源产物 sha256 与磁盘文件不一致：${art.path}`);
-      }
-    }
-    return;
-  }
-
-  const absRaw = !isBlank(source.origin?.path) ? resolve(sourceRoot, source.origin.path) : null;
-  for (const roleSpec of REPAIR_ROLE_SPECS) {
-    const art = normalized.find((a) => a && a.role === roleSpec.role);
-    if (!art || isBlank(art.path)) {
-      err(roleSpec.missingCode, `${where} audit_layer.analysis_artifacts 缺少必填${roleSpec.label} (${roleSpec.role})`);
-      continue;
-    }
-    const absArt = resolve(indexDir, art.path);
-    if (!existsSync(absArt) || !statSync(absArt).isFile()) {
-      err(roleSpec.missingCode, `${where} ${roleSpec.label}文件不存在：${art.path}`);
-      continue;
-    }
-    if (roleSpec.requireNonEmpty && roleSpec.emptyCode && isBlank(readFileSync(absArt, 'utf8'))) {
-      err(roleSpec.emptyCode, `${where} ${roleSpec.label}不能为空文件：${art.path}`);
-    }
-    if (!SHA256_RE.test(String(art.sha256 ?? ''))) {
-      err(roleSpec.hashCode, `${where} ${roleSpec.label}缺少合法 64 位 SHA-256：${art.path}`);
-      continue;
-    }
-    const diskSha = await sha256FileStream(absArt);
-    if (diskSha !== art.sha256) {
-      err(roleSpec.hashCode, `${where} ${roleSpec.label} sha256 与磁盘文件不一致：${art.path}`);
-    }
-    if (roleSpec.role === REPAIR_ARTIFACT_ROLES.WORKING_FILE) {
-      if (absRaw && safeRealpath(absArt) === safeRealpath(absRaw)) {
-        err('repaired_origin_in_place_mutation', `${where} 修复工作文件与未改动原件指向同一文件（禁止原地改原件）：${art.path}`);
-      }
-      if (al.snapshot_sha256 && art.sha256 && al.snapshot_sha256 !== art.sha256) {
-        err('repaired_working_file_hash_mismatch', `${where} audit_layer.snapshot_sha256 与 repaired_working_file 哈希不一致`);
-      }
-    }
-  }
-
-  for (let i = 0; i < normalized.length; i += 1) {
-    const art = normalized[i];
-    if (art && REPAIR_ROLE_SET.has(art.role)) continue;
-    if (!art || isBlank(art.path)) {
-      err('audit_layer_missing', `${where} analysis_artifacts[${i}] 缺少有效 path`);
-      continue;
-    }
-    const absArt = resolve(indexDir, art.path);
-    if (!existsSync(absArt) || !statSync(absArt).isFile()) {
-      err('audit_layer_missing', `${where} 修复溯源附加产物不存在：${art.path}`);
-    } else if (!SHA256_RE.test(String(art.sha256 ?? ''))) {
-      err('audit_layer_hash_mismatch', `${where} 修复溯源附加产物缺少合法 64 位 SHA-256：${art.path}`);
-    } else if ((await sha256FileStream(absArt)) !== art.sha256) {
-      err('audit_layer_hash_mismatch', `${where} 修复溯源附加产物 sha256 与磁盘文件不一致：${art.path}`);
-    }
-  }
-}
-
 async function checkAuditLayer(doc, indexDir, source, where, sourcesById, opts, err, warn) {
   if (isSkippedCoverage(source.coverage?.status)) return;
 
@@ -722,9 +771,7 @@ async function checkAuditLayer(doc, indexDir, source, where, sourcesById, opts, 
   if (al.mode === 'source_file') {
     if (al.path) err('audit_layer_path_unexpected', `${where} mode=source_file 不该有 audit_layer.path`);
     if (al.sha256) err('audit_layer_hash_unexpected', `${where} mode=source_file 不该有 audit_layer.sha256`);
-    if (Array.isArray(al.analysis_artifacts) && al.analysis_artifacts.length > 0) {
-      err('audit_layer_artifacts_unexpected', `${where} mode=source_file 不该有 audit_layer.analysis_artifacts`);
-    }
+    await checkAttachedArtifacts(indexDir, opts.sourceRoot, source, where, opts, err, warn);
     return;
   }
   if (al.mode === 'verified_analysis') {
@@ -735,7 +782,7 @@ async function checkAuditLayer(doc, indexDir, source, where, sourcesById, opts, 
     err('audit_layer_path_required', `${where} mode=${al.mode} 必须给 audit_layer.path`);
   } else {
     const p = resolve(indexDir, al.path);
-    if (!existsSync(p)) err('audit_layer_missing', `${where} 派生层文件不存在：${al.path}`);
+    if (!existsSync(p) || !statSync(p).isFile()) err('audit_layer_missing', `${where} 派生层文件不存在：${al.path}`);
     else if (al.sha256 && (await sha256FileStream(p)) !== al.sha256) {
       err('audit_layer_hash_mismatch', `${where} audit_layer.sha256 与文件不一致：${al.path}`);
     } else if (!al.sha256) warn('audit_layer_hash_absent', `${where} 派生层没有 sha256，无法复算`);
@@ -750,63 +797,37 @@ async function checkAuditLayer(doc, indexDir, source, where, sourcesById, opts, 
     if (isBlank(al.derived_from_sha256) || al.derived_from_sha256 !== source.origin.sha256) {
       err('audit_companion_source_hash', `${where} 核查底稿必须绑定当前原文件哈希（derived_from_sha256 === origin.sha256）`);
     }
-    if (Array.isArray(al.analysis_artifacts) && al.analysis_artifacts.length > 0) {
-      err('audit_layer_artifacts_unexpected', `${where} mode=audit_companion 不该有 audit_layer.analysis_artifacts`);
-    }
   }
 
-  if ((al.mode === 'normalized_corpus' || al.mode === 'normalized_table') && hasRepairedLineageSignal(source)) {
-    await checkRepairedLineageArtifacts(indexDir, opts.sourceRoot, source, where, opts, err, warn);
-  }
+  await checkAttachedArtifacts(indexDir, opts.sourceRoot, source, where, opts, err, warn);
 }
 
-function checkCoverage(doc, source, where, err, warn) {
+function checkCoverage(source, where, err) {
   const c = source.coverage;
-  if (
-    (doc.contract_version === 'source-index/2.1.0' || doc.contract_version === CURRENT_CONTRACT_VERSION)
-    && c.scope !== undefined && c.scope !== null && c.read_scope === undefined
-  ) {
-    warn('deprecated_scope_field', `${where} coverage.scope 已废弃，请迁移至 coverage.read_scope`);
-  }
   if (c.status === 'sampled' || c.status === 'partial') {
-    const readScope = c.read_scope ?? c.scope;
-    if (isBlank(readScope)) err('coverage_scope_required', `${where} coverage.status=${c.status} 必须写 coverage.read_scope（实际读到哪）`);
+    if (isBlank(c.read_scope)) err('coverage_scope_required', `${where} coverage.status=${c.status} 必须写 coverage.read_scope（实际读到哪）`);
   }
-  if (isSkippedCoverage(c.status)) {
+  if (c.status !== 'full') {
     if (isBlank(c.reason)) err('coverage_reason_required', `${where} coverage.status=${c.status} 必须写 coverage.reason`);
     if (isBlank(c.impact_if_incomplete)) {
-      err('coverage_impact_required', `${where} ${c.status} 必须写 impact_if_incomplete（未纳入它会让哪些判断不成立）`);
+      err('coverage_impact_required', `${where} coverage.status=${c.status} 必须写 coverage.impact_if_incomplete（未读全或未纳入它会让哪些判断不成立）`);
     }
-  } else if (c.status !== 'full' && isBlank(c.impact_if_incomplete)) {
-    warn('coverage_impact_absent', `${where} 没读全却没写 impact_if_incomplete（会让哪些判断不成立）`);
   }
 }
 
-function checkProvenance(doc, err, warn) {
-  const ver = doc.contract_version;
-  if (ver === 'source-index/2.0.0') {
-    warn('provenance_unregistered', '契约是 2.0.0：未登记 provenance（source/verified_derived/unverified_summary）。旧索引可读，但无法区分支撑依据与无原件摘要；新索引请写 3.0.0 并逐条补上');
-  }
+function checkProvenance(doc, err) {
   doc.sources.forEach((s, i) => {
     const where = `sources[${i}](${s.source_id})`;
     const isVa = s.audit_layer?.mode === 'verified_analysis';
     if (!isBlank(s.provenance)) {
-      const { value: norm, deprecated } = normalizeProvenance(s.provenance, { isVerifiedAnalysis: isVa });
-      if (ver === CURRENT_CONTRACT_VERSION) {
-        if (!VALID_PROVENANCES.has(s.provenance)) {
-          err(
-            'invalid_provenance_enum',
-            `${where} provenance=${JSON.stringify(s.provenance)} 不属于 source-index/3.0.0 受控枚举（仅允许 source | verified_derived | unverified_summary）`,
-          );
-          return;
-        }
-      } else if (deprecated) {
-        warn(
-          'deprecated_provenance_enum',
-          `${where} 使用了已弃用的 ${ver} provenance=${JSON.stringify(s.provenance)}，已只读映射为 ${norm}；请迁移至 source-index/3.0.0`,
+      if (!VALID_PROVENANCES.has(s.provenance)) {
+        err(
+          'invalid_provenance_enum',
+          `${where} provenance=${JSON.stringify(s.provenance)} 不属于 ${CURRENT_CONTRACT_VERSION} 受控枚举（仅允许 source | verified_derived | unverified_summary）`,
         );
+        return;
       }
-      if (norm === 'verified_derived' && !isVa) {
+      if (s.provenance === 'verified_derived' && !isVa) {
         err(
           'verified_derived_requires_verified_analysis',
           `${where} provenance=verified_derived 仅允许配对 audit_layer.mode=verified_analysis 使用`,
@@ -814,23 +835,16 @@ function checkProvenance(doc, err, warn) {
       }
     }
     if (isSkippedCoverage(s.coverage?.status)) return;
-    if (ver !== 'source-index/2.0.0' && isBlank(s.provenance)) {
-      err('provenance_required', `${where} 契约 ${ver} 要求登记 provenance（source/verified_derived/unverified_summary）—— 哈希只能证明文件没被改，证明不了内容血统可信`);
+    if (isBlank(s.provenance)) {
+      err('provenance_required', `${where} 契约 ${CURRENT_CONTRACT_VERSION} 要求登记 provenance（source/verified_derived/unverified_summary）—— 哈希只能证明文件没被改，证明不了内容血统可信`);
     }
   });
 }
 
-function checkBlindSpots(doc, seen, upstreamSourceIds, err, warn) {
+function checkBlindSpots(doc, seen, upstreamSourceIds, err) {
   const bySource = new Map();
   (doc.blind_spots || []).forEach((b, i) => {
-    if (
-      (doc.contract_version === 'source-index/2.1.0' || doc.contract_version === CURRENT_CONTRACT_VERSION)
-      && b.scope !== undefined && b.gap_scope === undefined
-    ) {
-      warn('deprecated_scope_field', `blind_spots[${i}].scope 已废弃，请迁移至 blind_spots[${i}].gap_scope`);
-    }
-    const gapScope = b.gap_scope ?? b.scope;
-    if (isBlank(gapScope)) {
+    if (isBlank(b.gap_scope)) {
       err('blind_spot_gap_scope_required', `blind_spots[${i}] 缺少非空的 gap_scope（未读缺口范围）`);
     }
     if (b.source_id) {
@@ -849,6 +863,10 @@ function checkBlindSpots(doc, seen, upstreamSourceIds, err, warn) {
   }
 }
 
+function unsupportedVersionMessage(ver) {
+  return `不支持的来源台账契约版本 ${JSON.stringify(ver)}；仅支持 ${CURRENT_CONTRACT_VERSION}，请升级该台账至 ${CURRENT_CONTRACT_VERSION}（薄内核顶层字段 + 开放 meta + 三值 provenance + read_scope/gap_scope + audit_layer.artifacts）`;
+}
+
 export async function validateSourceIndexDoc(
   doc,
   indexDir,
@@ -858,8 +876,18 @@ export async function validateSourceIndexDoc(
   const warnings = [];
   const err = (code, message) => errors.push({ code, message });
   const warn = (code, message) => warnings.push({ code, message });
-  const schema = loadSchemaCached(SOURCE_INDEX_SCHEMA_PATH);
 
+  if (isPlainObject(doc) && typeof doc.contract_version === 'string' && doc.contract_version !== CURRENT_CONTRACT_VERSION) {
+    err('unsupported_contract_version', unsupportedVersionMessage(doc.contract_version));
+    return {
+      valid: false,
+      errors,
+      warnings,
+      checked: { sources: Array.isArray(doc.sources) ? doc.sources.length : 0, blind_spots: Array.isArray(doc.blind_spots) ? doc.blind_spots.length : 0 },
+    };
+  }
+
+  const schema = loadSchemaCached(SOURCE_INDEX_SCHEMA_PATH);
   validateSchema(doc, schema, err, '$');
   if (errors.length) {
     return {
@@ -903,10 +931,10 @@ export async function validateSourceIndexDoc(
       err,
       warn,
     );
-    checkCoverage(doc, s, where, err, warn);
+    checkCoverage(s, where, err);
   }
-  checkProvenance(doc, err, warn);
-  checkBlindSpots(doc, seen, upstreamSourceIds, err, warn);
+  checkProvenance(doc, err);
+  checkBlindSpots(doc, seen, upstreamSourceIds, err);
 
   const actualHash = computeIndexSha256(doc);
   if (!stamp && doc.index_sha256 && actualHash !== doc.index_sha256) {
@@ -930,19 +958,6 @@ export async function validateSourceIndexFile(abs, { strictFiles = false, stamp 
   }
   return withFileLock(abs, async () => {
     const doc = JSON.parse(readFileSync(abs, 'utf8'));
-    const legacyReasons = findLegacyLedgerReasons(doc);
-    if (legacyReasons.length > 0) {
-      return {
-        doc,
-        valid: false,
-        errors: [{
-          code: 'legacy_ledger_write_forbidden',
-          message: `deprecated_provenance_enum: 禁止对旧版台账盖章写入（${legacyReasons.join('；')}）；仅只读命令（validate/surface/audit/gate）兼容 2.1.0，请先迁移至 ${CURRENT_CONTRACT_VERSION}（source | verified_derived | unverified_summary）`,
-        }],
-        warnings: [],
-        checked: { sources: (doc?.sources || []).length, blind_spots: (doc?.blind_spots || []).length },
-      };
-    }
     const result = await validateSourceIndexDoc(doc, dirname(abs), { strictFiles, stamp: true, _absPath: abs });
     let stderr = null;
     if (result.valid) {
@@ -976,38 +991,15 @@ function readIndexFile(indexPath) {
   } catch (e) {
     cliFail(`来源台账不是合法 JSON：${e.message}`);
   }
-  if (!doc || typeof doc !== 'object' || !Array.isArray(doc.sources)) {
+  if (!isPlainObject(doc) || !Array.isArray(doc.sources)) {
     cliFail(`来源台账缺少 sources 数组：${abs}`);
   }
   return { abs, doc };
 }
 
-function findLegacyLedgerReasons(doc) {
-  const reasons = [];
-  if (doc?.contract_version && doc.contract_version !== CURRENT_CONTRACT_VERSION) {
-    reasons.push(`contract_version=${doc.contract_version}`);
-  }
-  for (const s of doc?.sources || []) {
-    if (typeof s?.provenance === 'string' && Object.prototype.hasOwnProperty.call(LEGACY_PROVENANCE_MAP, s.provenance)) {
-      reasons.push(`sources[${s.source_id}].provenance=${s.provenance}`);
-    }
-    if (Array.isArray(s?.audit_layer?.upstream_provenance)) {
-      for (const rawProv of s.audit_layer.upstream_provenance) {
-        if (typeof rawProv === 'string' && Object.prototype.hasOwnProperty.call(LEGACY_PROVENANCE_MAP, rawProv)) {
-          reasons.push(`sources[${s.source_id}].audit_layer.upstream_provenance=${rawProv}`);
-        }
-      }
-    }
-  }
-  return reasons;
-}
-
 function assertWritableLedger(doc) {
-  const reasons = findLegacyLedgerReasons(doc);
-  if (reasons.length > 0) {
-    cliFail(
-      `legacy_ledger_write_forbidden (deprecated_provenance_enum): 禁止直接写入或覆盖旧版台账（${reasons.join('；')}）；仅只读命令（validate/surface/audit/gate）兼容 2.1.0，请先将台账迁移至 ${CURRENT_CONTRACT_VERSION}（source | verified_derived | unverified_summary）后再写入`,
-    );
+  if (doc?.contract_version !== CURRENT_CONTRACT_VERSION) {
+    cliFail(`unsupported_contract_version: ${unsupportedVersionMessage(doc?.contract_version)}`);
   }
 }
 
@@ -1018,6 +1010,7 @@ async function validateWrittenVerifiedAnalysisLineage(doc, abs, builtList, { str
   if (vaEntries.length === 0) return;
 
   const indexDir = dirname(abs);
+  const sourceRoot = resolve(indexDir, doc.source_root || '.');
   const sourcesById = new Map((doc.sources || []).map((s) => [s.source_id, s]));
   const upstreamSourceIds = new Set();
   const ancestors = new Set([resolve(abs)]);
@@ -1035,7 +1028,7 @@ async function validateWrittenVerifiedAnalysisLineage(doc, abs, builtList, { str
       entry,
       where,
       sourcesById,
-      { strictFiles, depth: 0, absPath: abs, ancestors, upstreamSourceIds, checkBlindSpots: false },
+      { strictFiles, sourceRoot, depth: 0, absPath: abs, ancestors, upstreamSourceIds, checkBlindSpots: false },
       err,
       warn,
     );
@@ -1070,6 +1063,622 @@ async function writeDoc(abs, doc, { stamp = false, strictFiles = false } = {}) {
   return doc;
 }
 
+const ALLOWED_REG_ENTRY_KEYS = new Set([
+  'source_id',
+  'origin',
+  'provenance',
+  'coverage',
+  'audit_layer',
+  'meta',
+  'blind_spot',
+  'blind_spots',
+  'replaces',
+]);
+const ALLOWED_ORIGIN_KEYS = new Set(['path', 'sha256', 'bytes']);
+const ALLOWED_COVERAGE_KEYS = new Set(['status', 'read_scope', 'reason', 'impact_if_incomplete']);
+const ALLOWED_AUDIT_LAYER_KEYS = new Set([
+  'mode', 'path', 'sha256', 'derived_from_sha256', 'snapshot_sha256',
+  'method', 'anchor_marks', 'artifacts', 'derived_from_sources',
+  'upstream_source_index', 'upstream_provenance', 'upstream_blind_spots',
+]);
+const ALLOWED_ARTIFACT_KEYS = new Set(['path', 'sha256', 'non_empty', 'role']);
+const ALLOWED_UPSTREAM_INDEX_KEYS = new Set(['path', 'index_sha256']);
+const ALLOWED_BLIND_SPOT_KEYS = new Set(['source_id', 'gap_scope', 'reason', 'impact']);
+
+function assertOnlyAllowedKeys(obj, allowed, contextLabel, hint = '') {
+  const unknown = Object.keys(obj).filter((k) => !allowed.has(k));
+  if (unknown.length > 0) {
+    const suffix = hint ? `（${hint}）` : '';
+    cliFail(`${contextLabel} 包含未知或已退役字段：${unknown.join(', ')}${suffix}`);
+  }
+}
+
+async function pinAttachedArtifacts(indexDir, sourceRoot, auditLayer, rawArtifacts, errPrefix = '') {
+  if (!Array.isArray(rawArtifacts)) {
+    cliFail(`${errPrefix}audit_layer.artifacts 必须是规范对象数组`);
+  }
+  const permittedRoots = getPermittedArtifactRoots(indexDir, sourceRoot, auditLayer);
+  const pinned = [];
+  for (let i = 0; i < rawArtifacts.length; i += 1) {
+    const art = rawArtifacts[i];
+    if (!isPlainObject(art)) {
+      cliFail(`${errPrefix}audit_layer.artifacts[${i}] 必须是规范对象 { path, sha256?, non_empty?, role? }`);
+    }
+    assertOnlyAllowedKeys(
+      art,
+      ALLOWED_ARTIFACT_KEYS,
+      `${errPrefix}audit_layer.artifacts[${i}]`,
+      '仅允许 path, sha256, non_empty, role',
+    );
+    const pathCheck = validateArtifactPath(art.path, indexDir, permittedRoots);
+    if (!pathCheck.ok) {
+      cliFail(`${errPrefix}artifact_path_invalid: audit_layer.artifacts[${i}] ${pathCheck.reason}`);
+    }
+    const { absPath } = pathCheck;
+    if (!existsSync(absPath) || !statSync(absPath).isFile()) {
+      cliFail(`${errPrefix}artifact_missing: 关联产物不存在或不是普通文件：${art.path}`);
+    }
+    if (art.non_empty !== undefined && typeof art.non_empty !== 'boolean') {
+      cliFail(`${errPrefix}audit_layer.artifacts[${i}].non_empty 必须是布尔值`);
+    }
+    if (art.role !== undefined && art.role !== null && (typeof art.role !== 'string' || isBlank(art.role))) {
+      cliFail(`${errPrefix}audit_layer.artifacts[${i}].role 必须是非空字符串或 null`);
+    }
+    if (art.non_empty === true && isBlank(readFileSync(absPath, 'utf8'))) {
+      cliFail(`${errPrefix}artifact_empty: 关联产物声明 non_empty=true 但文件为空或仅含空白：${art.path}`);
+    }
+    if (art.sha256 !== undefined && art.sha256 !== null && !SHA256_RE.test(String(art.sha256))) {
+      cliFail(`${errPrefix}artifact_hash_mismatch: audit_layer.artifacts[${i}].sha256 必须是 64 位小写十六进制`);
+    }
+    const diskSha = await sha256FileStream(absPath);
+    if (art.sha256 && art.sha256 !== diskSha) {
+      cliFail(`${errPrefix}artifact_hash_mismatch: 关联产物 sha256 与磁盘文件不一致：${art.path}`);
+    }
+    pinned.push({
+      path: art.path,
+      sha256: diskSha,
+      ...(art.non_empty !== undefined ? { non_empty: art.non_empty } : {}),
+      ...(art.role !== undefined && art.role !== null ? { role: art.role } : {}),
+    });
+  }
+  return pinned;
+}
+
+async function buildAuditLayer(indexDir, sourceRoot, rawAl, { originSha256, skipped }, errPrefix = '') {
+  if (rawAl === null) {
+    if (skipped) return null;
+    cliFail(`${errPrefix}非 unread/excluded 来源的 audit_layer 不能为 null`);
+  }
+  const alSpec = rawAl ?? { mode: 'source_file' };
+  const mode = alSpec.mode ?? 'source_file';
+  if (!VALID_MODES.has(mode)) {
+    cliFail(`${errPrefix}非法 audit_layer.mode ${JSON.stringify(mode)}；必须是 ${[...VALID_MODES].join(' | ')}`);
+  }
+
+  if (mode === 'source_file') {
+    if (!isBlank(alSpec.path)) {
+      cliFail(`${errPrefix}mode=source_file 时不得传入 audit_layer.path`);
+    }
+    if (!isBlank(alSpec.sha256)) {
+      cliFail(`${errPrefix}mode=source_file 时不得传入 audit_layer.sha256`);
+    }
+    let pinnedArtifacts = null;
+    if (!skipped && Array.isArray(alSpec.artifacts) && alSpec.artifacts.length > 0) {
+      pinnedArtifacts = await pinAttachedArtifacts(indexDir, sourceRoot, { mode }, alSpec.artifacts, errPrefix);
+    }
+    return {
+      mode: 'source_file',
+      path: null,
+      sha256: null,
+      derived_from_sha256: null,
+      snapshot_sha256: null,
+      method: alSpec.method ?? null,
+      anchor_marks: null,
+      ...(pinnedArtifacts ? { artifacts: pinnedArtifacts } : {}),
+    };
+  }
+
+  if (mode === 'verified_analysis') {
+    if (!Array.isArray(alSpec.artifacts) || alSpec.artifacts.length === 0) {
+      cliFail(`${errPrefix}mode=verified_analysis 必须提供非空 audit_layer.artifacts`);
+    }
+    if (!Array.isArray(alSpec.derived_from_sources) || alSpec.derived_from_sources.length === 0) {
+      cliFail(`${errPrefix}mode=verified_analysis 必须提供非空 audit_layer.derived_from_sources`);
+    }
+    for (const upId of alSpec.derived_from_sources) {
+      if (!isValidSourceId(upId)) {
+        cliFail(`${errPrefix}audit_layer.derived_from_sources 包含非法 source_id：${JSON.stringify(upId)}`);
+      }
+    }
+
+    let upstreamIndexObj = null;
+    if (alSpec.upstream_source_index !== undefined && alSpec.upstream_source_index !== null) {
+      const ref = alSpec.upstream_source_index;
+      if (!isPlainObject(ref) || isBlank(ref.path)) {
+        cliFail(`${errPrefix}audit_layer.upstream_source_index 必须是规范对象 { path, index_sha256? }`);
+      }
+      assertOnlyAllowedKeys(ref, ALLOWED_UPSTREAM_INDEX_KEYS, `${errPrefix}audit_layer.upstream_source_index`);
+      const absUp = resolve(indexDir, ref.path);
+      if (!existsSync(absUp) || !statSync(absUp).isFile()) {
+        cliFail(`${errPrefix}上游来源台账不存在：${ref.path}`);
+      }
+      let upDoc;
+      try {
+        upDoc = JSON.parse(readFileSync(absUp, 'utf8'));
+      } catch (e) {
+        cliFail(`${errPrefix}上游来源台账不是合法 JSON：${e.message}`);
+      }
+      assertWritableLedger(upDoc);
+      if (ref.index_sha256 !== undefined && ref.index_sha256 !== null && !SHA256_RE.test(String(ref.index_sha256))) {
+        cliFail(`${errPrefix}upstream_source_index.index_sha256 必须是 64 位小写十六进制`);
+      }
+      upstreamIndexObj = {
+        path: ref.path,
+        index_sha256: ref.index_sha256 ?? upDoc.index_sha256 ?? null,
+      };
+    }
+
+    const pinnedArtifacts = await pinAttachedArtifacts(
+      indexDir,
+      sourceRoot,
+      { mode: 'verified_analysis', ...(upstreamIndexObj ? { upstream_source_index: upstreamIndexObj } : {}) },
+      alSpec.artifacts,
+      errPrefix,
+    );
+
+    let manifestSha = null;
+    if (!isBlank(alSpec.path)) {
+      const absManifest = resolve(indexDir, alSpec.path);
+      if (!existsSync(absManifest) || !statSync(absManifest).isFile()) {
+        cliFail(`${errPrefix}verified_analysis 清单文件不存在：${alSpec.path}`);
+      }
+      manifestSha = await sha256FileStream(absManifest);
+      if (alSpec.sha256 && alSpec.sha256 !== manifestSha) {
+        cliFail(`${errPrefix}audit_layer.sha256 与清单文件不一致：${alSpec.path}`);
+      }
+    }
+
+    return {
+      mode: 'verified_analysis',
+      path: alSpec.path ?? null,
+      sha256: manifestSha,
+      derived_from_sha256: alSpec.derived_from_sha256 ?? null,
+      snapshot_sha256: alSpec.snapshot_sha256 ?? null,
+      method: alSpec.method ?? null,
+      anchor_marks: null,
+      artifacts: pinnedArtifacts,
+      derived_from_sources: alSpec.derived_from_sources,
+      ...(upstreamIndexObj ? { upstream_source_index: upstreamIndexObj } : {}),
+      ...(Array.isArray(alSpec.upstream_provenance) ? { upstream_provenance: alSpec.upstream_provenance } : {}),
+      ...(Array.isArray(alSpec.upstream_blind_spots) ? { upstream_blind_spots: alSpec.upstream_blind_spots } : {}),
+    };
+  }
+
+  // audit_companion | normalized_table | normalized_corpus
+  if (skipped && isBlank(alSpec.path)) {
+    return {
+      mode,
+      path: null,
+      sha256: null,
+      derived_from_sha256: null,
+      snapshot_sha256: null,
+      method: alSpec.method ?? null,
+      anchor_marks: alSpec.anchor_marks ?? null,
+    };
+  }
+  const auditPath = alSpec.path;
+  if (isBlank(auditPath)) {
+    cliFail(`${errPrefix}mode=${mode} 时必须传入 audit_layer.path`);
+  }
+  const absAudit = resolve(indexDir, auditPath);
+  if (!existsSync(absAudit) || !statSync(absAudit).isFile()) {
+    cliFail(`${errPrefix}派生层文件不存在：${auditPath}`);
+  }
+  const diskAuditSha = await sha256FileStream(absAudit);
+  if (alSpec.sha256 !== undefined && alSpec.sha256 !== null) {
+    if (!SHA256_RE.test(String(alSpec.sha256))) {
+      cliFail(`${errPrefix}audit_layer.sha256 必须是 64 位小写十六进制`);
+    }
+    if (alSpec.sha256 !== diskAuditSha) {
+      cliFail(`${errPrefix}audit_layer.sha256 与磁盘文件不一致：${auditPath}`);
+    }
+  }
+  const snapshotSha = alSpec.snapshot_sha256 ?? null;
+  if (snapshotSha !== null && !SHA256_RE.test(snapshotSha)) {
+    cliFail(`${errPrefix}audit_layer.snapshot_sha256 必须是 64 位小写十六进制`);
+  }
+  const explicitDerived = alSpec.derived_from_sha256;
+  if (explicitDerived !== undefined && explicitDerived !== null && !SHA256_RE.test(explicitDerived)) {
+    cliFail(`${errPrefix}audit_layer.derived_from_sha256 必须是 64 位小写十六进制`);
+  }
+  const derivedFrom = explicitDerived ?? (skipped ? null : originSha256);
+
+  let pinnedArtifacts = null;
+  if (!skipped && Array.isArray(alSpec.artifacts) && alSpec.artifacts.length > 0) {
+    pinnedArtifacts = await pinAttachedArtifacts(indexDir, sourceRoot, { mode }, alSpec.artifacts, errPrefix);
+  }
+
+  return {
+    mode,
+    path: auditPath,
+    sha256: diskAuditSha,
+    derived_from_sha256: derivedFrom,
+    snapshot_sha256: snapshotSha,
+    method: alSpec.method ?? null,
+    anchor_marks: alSpec.anchor_marks ?? null,
+    ...(pinnedArtifacts ? { artifacts: pinnedArtifacts } : {}),
+  };
+}
+
+function parseBlindSpotItem(raw, defaultSourceId, errPrefix) {
+  if (!isPlainObject(raw)) cliFail(`${errPrefix}必须是规范盲区对象 { gap_scope, reason, impact }`);
+  assertOnlyAllowedKeys(
+    raw,
+    ALLOWED_BLIND_SPOT_KEYS,
+    errPrefix,
+    '仅允许 source_id, gap_scope, reason, impact（scope 已退役，请改用 gap_scope）',
+  );
+  if (isBlank(raw.gap_scope) || isBlank(raw.reason) || isBlank(raw.impact)) {
+    cliFail(`${errPrefix}必须提供非空的 gap_scope、reason 与 impact`);
+  }
+  const sid = raw.source_id === undefined ? defaultSourceId : raw.source_id;
+  if (sid !== null && !isValidSourceId(sid)) {
+    cliFail(`${errPrefix}source_id 非法：${JSON.stringify(sid)}`);
+  }
+  return {
+    source_id: sid,
+    gap_scope: String(raw.gap_scope),
+    reason: String(raw.reason),
+    impact: String(raw.impact),
+  };
+}
+
+function parseCanonicalRegisterItem(raw, idx, isArray) {
+  const errPrefix = isArray ? `json[${idx}] ` : 'json ';
+  if (!isPlainObject(raw)) {
+    cliFail(`${errPrefix}必须是 source-index/4.0.0 规范条目对象`);
+  }
+  assertOnlyAllowedKeys(
+    raw,
+    ALLOWED_REG_ENTRY_KEYS,
+    errPrefix.trim(),
+    '仅接受 source-index/4.0.0 规范字段：source_id, origin, provenance, coverage, audit_layer, meta, blind_spot, blind_spots, replaces；消费方自定义元数据（role/kind/notes/url/counts/anchors 等）请放入 meta',
+  );
+
+  const sourceId = raw.source_id;
+  if (isBlank(sourceId)) cliFail(`${errPrefix}缺少必填字段 source_id`);
+  if (!isValidSourceId(sourceId)) {
+    cliFail(`${errPrefix}非法 source_id ${JSON.stringify(sourceId)}；仅允许 ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ 且不得含 ..`);
+  }
+
+  if (!isPlainObject(raw.origin)) {
+    cliFail(`${errPrefix}缺少规范 origin 对象 { path, sha256?, bytes? }`);
+  }
+  assertOnlyAllowedKeys(raw.origin, ALLOWED_ORIGIN_KEYS, `${errPrefix}origin`, '仅允许 path, sha256, bytes；url 请移入 meta');
+  if (isBlank(raw.origin.path)) cliFail(`${errPrefix}origin.path 必须是非空相对路径`);
+  if (raw.origin.sha256 !== undefined && raw.origin.sha256 !== null && !SHA256_RE.test(String(raw.origin.sha256))) {
+    cliFail(`${errPrefix}origin.sha256 必须是 64 位小写十六进制`);
+  }
+  if (raw.origin.bytes !== undefined && (!Number.isInteger(raw.origin.bytes) || raw.origin.bytes < 0)) {
+    cliFail(`${errPrefix}origin.bytes 必须是非负整数`);
+  }
+
+  let coverage = { status: 'full', read_scope: null, reason: null, impact_if_incomplete: null };
+  if (raw.coverage !== undefined) {
+    if (!isPlainObject(raw.coverage)) {
+      cliFail(`${errPrefix}coverage 必须是规范对象 { status, read_scope?, reason?, impact_if_incomplete? }`);
+    }
+    assertOnlyAllowedKeys(
+      raw.coverage,
+      ALLOWED_COVERAGE_KEYS,
+      `${errPrefix}coverage`,
+      '仅允许 status, read_scope, reason, impact_if_incomplete（scope 已退役，counts 请移入 meta）',
+    );
+    const st = raw.coverage.status;
+    if (!VALID_COVERAGES.has(st)) {
+      cliFail(`${errPrefix}coverage.status 非法：${JSON.stringify(st)}；允许 ${[...VALID_COVERAGES].join(' | ')}`);
+    }
+    for (const field of ['read_scope', 'reason', 'impact_if_incomplete']) {
+      if (raw.coverage[field] !== undefined && raw.coverage[field] !== null && typeof raw.coverage[field] !== 'string') {
+        cliFail(`${errPrefix}coverage.${field} 必须是字符串或 null`);
+      }
+    }
+    coverage = {
+      status: st,
+      read_scope: raw.coverage.read_scope ?? null,
+      reason: raw.coverage.reason ?? null,
+      impact_if_incomplete: raw.coverage.impact_if_incomplete ?? null,
+    };
+  }
+
+  const provenance = raw.provenance === null ? undefined : raw.provenance;
+  if (provenance !== undefined && !VALID_PROVENANCES.has(provenance)) {
+    cliFail(`${errPrefix}非法 provenance ${JSON.stringify(provenance)}；必须是 source | verified_derived | unverified_summary`);
+  }
+
+  const hasAuditLayer = Object.prototype.hasOwnProperty.call(raw, 'audit_layer');
+  let auditLayerSpec = undefined;
+  if (hasAuditLayer) {
+    if (raw.audit_layer === null) {
+      auditLayerSpec = null;
+    } else if (!isPlainObject(raw.audit_layer)) {
+      cliFail(`${errPrefix}audit_layer 必须是规范对象或 null`);
+    } else {
+      assertOnlyAllowedKeys(
+        raw.audit_layer,
+        ALLOWED_AUDIT_LAYER_KEYS,
+        `${errPrefix}audit_layer`,
+        'analysis_artifacts 已退役，请改用 audit_layer.artifacts',
+      );
+      for (const field of ['path', 'sha256', 'derived_from_sha256', 'snapshot_sha256', 'method', 'anchor_marks']) {
+        if (raw.audit_layer[field] !== undefined && raw.audit_layer[field] !== null && typeof raw.audit_layer[field] !== 'string') {
+          cliFail(`${errPrefix}audit_layer.${field} 必须是字符串或 null`);
+        }
+      }
+      if (raw.audit_layer.upstream_provenance !== undefined && raw.audit_layer.upstream_provenance !== null) {
+        if (!Array.isArray(raw.audit_layer.upstream_provenance) || !raw.audit_layer.upstream_provenance.every((p) => VALID_PROVENANCES.has(p))) {
+          cliFail(`${errPrefix}audit_layer.upstream_provenance 必须是 source | verified_derived | unverified_summary 数组`);
+        }
+      }
+      if (raw.audit_layer.upstream_blind_spots !== undefined && raw.audit_layer.upstream_blind_spots !== null) {
+        if (!Array.isArray(raw.audit_layer.upstream_blind_spots)) {
+          cliFail(`${errPrefix}audit_layer.upstream_blind_spots 必须是数组`);
+        }
+        raw.audit_layer.upstream_blind_spots.forEach((b, bIdx) => {
+          parseBlindSpotItem(b, null, `${errPrefix}audit_layer.upstream_blind_spots[${bIdx}]`);
+        });
+      }
+      auditLayerSpec = raw.audit_layer;
+    }
+  }
+
+  const hasMeta = Object.prototype.hasOwnProperty.call(raw, 'meta');
+  if (hasMeta && !isPlainObject(raw.meta)) {
+    cliFail(`${errPrefix}meta 必须是 JSON 对象`);
+  }
+
+  const blindSpots = [];
+  if (raw.blind_spot !== undefined && raw.blind_spot !== null) {
+    blindSpots.push(parseBlindSpotItem(raw.blind_spot, sourceId, `${errPrefix}blind_spot`));
+  }
+  if (raw.blind_spots !== undefined && raw.blind_spots !== null) {
+    if (!Array.isArray(raw.blind_spots)) cliFail(`${errPrefix}blind_spots 必须是数组`);
+    raw.blind_spots.forEach((b, bIdx) => {
+      blindSpots.push(parseBlindSpotItem(b, sourceId, `${errPrefix}blind_spots[${bIdx}]`));
+    });
+  }
+
+  const replaces = [];
+  if (raw.replaces !== undefined && raw.replaces !== null) {
+    if (!Array.isArray(raw.replaces) || !raw.replaces.every((x) => isValidSourceId(x))) {
+      cliFail(`${errPrefix}replaces 必须是合法 source_id 字符串数组`);
+    }
+    replaces.push(...raw.replaces);
+  }
+
+  return {
+    sourceId,
+    originRel: String(raw.origin.path),
+    expectedOriginSha256: raw.origin.sha256 ?? null,
+    provenance,
+    coverage,
+    hasAuditLayer,
+    auditLayerSpec,
+    hasMeta,
+    meta: hasMeta ? raw.meta : undefined,
+    blindSpots,
+    replaces,
+    fromFlatFlags: false,
+    errPrefix,
+  };
+}
+
+function flatFlagsToSpec(flags) {
+  const sourceId = strFlag(flags, '--id');
+  const originRel = strFlag(flags, '--path');
+  const provenance = strFlag(flags, '--provenance');
+  const coverageStatus = strFlag(flags, '--coverage') ?? 'full';
+  const readScope = strFlag(flags, '--read-scope') ?? null;
+  const gapScope = strFlag(flags, '--gap-scope') ?? null;
+  const reason = strFlag(flags, '--reason') ?? null;
+  const impact = strFlag(flags, '--impact') ?? null;
+
+  if (isBlank(sourceId)) cliFail('register 必须提供 --id');
+  if (!isValidSourceId(sourceId)) {
+    cliFail(`非法 source_id ${JSON.stringify(sourceId)}；仅允许 ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ 且不得含 ..`);
+  }
+  if (isBlank(originRel)) cliFail('register 必须提供 --path');
+  if (!VALID_COVERAGES.has(coverageStatus)) {
+    cliFail(`register --coverage 非法：${JSON.stringify(coverageStatus)}；允许 ${[...VALID_COVERAGES].join(' | ')}`);
+  }
+  if (provenance !== undefined && !VALID_PROVENANCES.has(provenance)) {
+    cliFail(`非法 --provenance ${JSON.stringify(provenance)}；必须是 source | verified_derived | unverified_summary`);
+  }
+  if (!isBlank(gapScope) && (isBlank(reason) || isBlank(impact))) {
+    if (coverageStatus !== 'partial' && coverageStatus !== 'sampled') {
+      cliFail('提供 --gap-scope 时必须同时提供 --reason 与 --impact');
+    }
+  }
+  const blindSpots = !isBlank(gapScope) && !isBlank(reason) && !isBlank(impact)
+    ? [{ source_id: sourceId, gap_scope: gapScope, reason, impact }]
+    : [];
+
+  return {
+    sourceId,
+    originRel,
+    expectedOriginSha256: null,
+    provenance,
+    coverage: {
+      status: coverageStatus,
+      read_scope: readScope,
+      reason,
+      impact_if_incomplete: impact,
+    },
+    hasAuditLayer: false,
+    auditLayerSpec: undefined,
+    hasMeta: false,
+    meta: undefined,
+    blindSpots,
+    rawGapScope: gapScope,
+    replaces: [],
+    fromFlatFlags: true,
+    errPrefix: '',
+  };
+}
+
+async function validateAndBuildEntry(indexDir, sourceRoot, spec, existingEntry = null, existingBlindSpots = []) {
+  const { errPrefix, sourceId, originRel, provenance, coverage } = spec;
+  const skipped = isSkippedCoverage(coverage.status);
+
+  if (!skipped && provenance === undefined) {
+    cliFail(`${errPrefix}provenance 为必填项（source | verified_derived | unverified_summary），非 unread/excluded 来源绝不允许缺省或静默伪造`);
+  }
+
+  const preserveExistingAuditLayer = Boolean(
+    !spec.hasAuditLayer
+      && existingEntry
+      && !skipped
+      && existingEntry.origin?.path === originRel
+      && existingEntry.audit_layer,
+  );
+  const effectiveMode = spec.hasAuditLayer
+    ? (spec.auditLayerSpec?.mode ?? null)
+    : (preserveExistingAuditLayer ? existingEntry.audit_layer.mode : 'source_file');
+
+  if (provenance === 'verified_derived' && effectiveMode !== 'verified_analysis') {
+    cliFail(`${errPrefix}verified_derived_requires_verified_analysis: provenance=verified_derived 仅允许配对 audit_layer.mode=verified_analysis 使用`);
+  }
+  if (!skipped && effectiveMode === 'verified_analysis' && provenance === 'source') {
+    cliFail(`${errPrefix}verified_analysis_provenance_laundered: mode=verified_analysis 严禁声明 provenance=source，仅允许 verified_derived 或 unverified_summary`);
+  }
+
+  if (coverage.status === 'partial' || coverage.status === 'sampled') {
+    if (isBlank(coverage.read_scope)) {
+      cliFail(`${errPrefix}coverage=${coverage.status} 必须提供 ${spec.fromFlatFlags ? '--read-scope' : 'coverage.read_scope'}（已读/已覆盖范围）`);
+    }
+    const hasExistingSourceBs = existingBlindSpots.some((b) => b.source_id === sourceId);
+    const hasNewSourceBs = spec.blindSpots.some((b) => b.source_id === sourceId);
+    if (!hasNewSourceBs && (spec.fromFlatFlags || !hasExistingSourceBs)) {
+      if (!spec.fromFlatFlags || isBlank(spec.rawGapScope)) {
+        cliFail(
+          `${errPrefix}coverage=${coverage.status} 必须提供 ${spec.fromFlatFlags ? '--gap-scope' : 'blind_spot: { gap_scope, reason, impact }'}（未读缺口范围，且绝不从 read_scope 抄写）`,
+        );
+      }
+    }
+    if (isBlank(coverage.reason)) {
+      cliFail(`${errPrefix}coverage=${coverage.status} 必须提供 ${spec.fromFlatFlags ? '--reason' : 'coverage.reason'}（未读全或抽样原因）`);
+    }
+    if (isBlank(coverage.impact_if_incomplete)) {
+      cliFail(`${errPrefix}coverage=${coverage.status} 必须提供 ${spec.fromFlatFlags ? '--impact' : 'coverage.impact_if_incomplete'}（信息不全会让哪些判断不成立）`);
+    }
+  }
+  if (skipped && isBlank(coverage.reason)) {
+    cliFail(`${errPrefix}coverage=${coverage.status} 必须提供 ${spec.fromFlatFlags ? '--reason' : 'coverage.reason'}`);
+  }
+  if (skipped && isBlank(coverage.impact_if_incomplete)) {
+    cliFail(`${errPrefix}coverage=${coverage.status} 必须提供 ${spec.fromFlatFlags ? '--impact' : 'coverage.impact_if_incomplete'}（未纳入它会让哪些判断不成立）`);
+  }
+
+  let origin;
+  if (skipped) {
+    origin = { path: originRel, sha256: null };
+  } else {
+    const absOrigin = resolve(sourceRoot, originRel);
+    if (!existsSync(absOrigin) || !statSync(absOrigin).isFile()) {
+      cliFail(`${errPrefix}来源文件不存在：${absOrigin}`);
+    }
+    const st = statSync(absOrigin);
+    const diskSha = await sha256FileStream(absOrigin);
+    if (spec.expectedOriginSha256 && spec.expectedOriginSha256 !== diskSha) {
+      cliFail(`${errPrefix}origin.sha256 与磁盘文件不一致：${originRel}`);
+    }
+    origin = {
+      path: originRel,
+      sha256: diskSha,
+      bytes: st.size,
+    };
+  }
+
+  let auditLayer;
+  if (preserveExistingAuditLayer) {
+    auditLayer = structuredClone(existingEntry.audit_layer);
+  } else {
+    auditLayer = await buildAuditLayer(
+      indexDir,
+      sourceRoot,
+      spec.hasAuditLayer ? spec.auditLayerSpec : { mode: 'source_file' },
+      { originSha256: origin.sha256, skipped },
+      errPrefix,
+    );
+  }
+
+  const effectiveMeta = spec.hasMeta ? spec.meta : (existingEntry?.meta ? structuredClone(existingEntry.meta) : undefined);
+
+  const entry = {
+    source_id: sourceId,
+    origin,
+    ...(provenance ? { provenance } : {}),
+    coverage: {
+      status: coverage.status,
+      read_scope: coverage.read_scope ?? null,
+      reason: coverage.reason ?? null,
+      impact_if_incomplete: coverage.impact_if_incomplete ?? null,
+    },
+    ...(auditLayer !== null ? { audit_layer: auditLayer } : {}),
+    ...(effectiveMeta !== undefined ? { meta: effectiveMeta } : {}),
+  };
+
+  return { entry, blindSpots: spec.blindSpots };
+}
+
+function upsertBlindSpot(doc, bs) {
+  if (!Array.isArray(doc.blind_spots)) doc.blind_spots = [];
+  const idx = doc.blind_spots.findIndex(
+    (b) => (b.source_id ?? null) === (bs.source_id ?? null) && b.gap_scope === bs.gap_scope,
+  );
+  if (idx >= 0) doc.blind_spots[idx] = bs;
+  else doc.blind_spots.push(bs);
+}
+
+function applyBuiltEntries(doc, builtList) {
+  if (!Array.isArray(doc.blind_spots)) doc.blind_spots = [];
+  for (const { entry, blindSpots } of builtList) {
+    const existingIdx = doc.sources.findIndex((s) => s.source_id === entry.source_id);
+    if (existingIdx >= 0) doc.sources[existingIdx] = entry;
+    else doc.sources.push(entry);
+    for (const bs of blindSpots) upsertBlindSpot(doc, bs);
+  }
+}
+
+function assertRemovableSourceIds(remainingSources, removeIdSet) {
+  if (!removeIdSet || removeIdSet.size === 0) return;
+  for (const s of remainingSources) {
+    if (s.audit_layer?.mode !== 'verified_analysis') continue;
+    if (s.audit_layer.upstream_source_index) continue;
+    const deps = Array.isArray(s.audit_layer.derived_from_sources) ? s.audit_layer.derived_from_sources : [];
+    for (const dep of deps) {
+      if (removeIdSet.has(dep)) {
+        cliFail(
+          `source_referenced_by_verified_analysis: 无法移除来源 ${dep}，仍被剩余 verified_analysis 条目 ${s.source_id} 的 derived_from_sources 引用`,
+        );
+      }
+    }
+  }
+}
+
+const DEPRECATED_SCOPE_FLAGS = Object.freeze({
+  '--scope': '请明确区分 --read-scope（已读范围）与 --gap-scope（未读缺口）',
+  '--coverage-scope': '请明确区分 --read-scope（已读范围）与 --gap-scope（未读缺口）',
+});
+
+const DEPRECATED_REGISTER_FLAGS = Object.freeze({
+  ...DEPRECATED_SCOPE_FLAGS,
+  '--replace-ids': '请改用 ledger remove --id <id> 或在规范 --json/--json-stdin 条目中声明 replaces: [...] ',
+  '--batch-file': '请改用 ledger register --json <file> 或 --json-stdin',
+});
+
+const FLAT_REGISTER_FLAGS = ['--id', '--path', '--provenance', '--coverage', '--read-scope', '--gap-scope', '--reason', '--impact'];
+
 async function cmdInit(argv, cwd) {
   const parsed = parseStrictArgs(argv, { values: ['--source-root'] });
   if (parsed.help) return { code: 0, stdout: LEDGER_SUBCOMMAND_HELP.init.trimEnd() };
@@ -1093,554 +1702,171 @@ async function cmdInit(argv, cwd) {
   return { code: 0, stdout: JSON.stringify({ ok: true, command: 'init', path: abs, source_root: doc.source_root }, null, 2) };
 }
 
-async function buildAuditLayer(indexDir, spec, { originSha256, absOrigin = null, skipped }, errPrefix = '') {
-  const mode = spec.mode ?? 'source_file';
-  if (!VALID_MODES.has(mode)) {
-    cliFail(`${errPrefix}非法 mode ${JSON.stringify(mode)}；必须是 ${[...VALID_MODES].join(' | ')}`);
-  }
-  if (
-    spec.analysisArtifacts !== undefined
-    && spec.analysisArtifacts !== null
-    && mode !== 'verified_analysis'
-    && mode !== 'normalized_corpus'
-    && mode !== 'normalized_table'
-  ) {
-    cliFail(`${errPrefix}mode=${mode} 不支持 analysis_artifacts（仅允许 verified_analysis | normalized_table | normalized_corpus）`);
-  }
-  if (mode === 'source_file') {
-    if (spec.auditPath) {
-      cliFail(`${errPrefix}mode=source_file 时不得传入 audit_path`);
-    }
-    return {
-      mode: 'source_file',
-      path: null,
-      sha256: null,
-      derived_from_sha256: null,
-      snapshot_sha256: null,
-      method: null,
-      anchor_marks: null,
-    };
-  }
-  if (mode === 'verified_analysis') {
-    if (!Array.isArray(spec.analysisArtifacts) || spec.analysisArtifacts.length === 0) {
-      cliFail(`${errPrefix}mode=verified_analysis 必须提供非空 --analysis-artifacts`);
-    }
-    if (!Array.isArray(spec.derivedFromSources) || spec.derivedFromSources.length === 0) {
-      cliFail(`${errPrefix}mode=verified_analysis 必须提供非空 --derived-from-sources`);
-    }
-    const pinnedArtifacts = [];
-    for (let i = 0; i < spec.analysisArtifacts.length; i += 1) {
-      const art = normalizeArtifactSpec(spec.analysisArtifacts[i]);
-      if (!art || isBlank(art.path)) {
-        cliFail(`${errPrefix}analysis_artifacts[${i}] 必须提供有效相对路径`);
-      }
-      const absArt = resolve(indexDir, art.path);
-      if (!existsSync(absArt) || !statSync(absArt).isFile()) {
-        cliFail(`${errPrefix}分析产物不存在：${art.path}`);
-      }
-      const artSha = await sha256FileStream(absArt);
-      pinnedArtifacts.push({
-        path: art.path,
-        sha256: artSha,
-        ...(art.role ? { role: art.role } : {}),
-      });
-    }
-
-    let manifestSha = null;
-    if (!isBlank(spec.auditPath)) {
-      const absManifest = resolve(indexDir, spec.auditPath);
-      if (!existsSync(absManifest) || !statSync(absManifest).isFile()) {
-        cliFail(`${errPrefix}verified_analysis 清单文件不存在：${spec.auditPath}`);
-      }
-      manifestSha = await sha256FileStream(absManifest);
-    }
-
-    let upstreamIndexObj = null;
-    if (spec.upstreamSourceIndex) {
-      const ref = normalizeUpstreamIndexRef(spec.upstreamSourceIndex);
-      if (!ref || isBlank(ref.path)) cliFail(`${errPrefix}upstream_source_index 格式无效`);
-      const absUp = resolve(indexDir, ref.path);
-      if (!existsSync(absUp) || !statSync(absUp).isFile()) {
-        cliFail(`${errPrefix}上游来源台账不存在：${ref.path}`);
-      }
-      const upDoc = JSON.parse(readFileSync(absUp, 'utf8'));
-      upstreamIndexObj = {
-        path: ref.path,
-        index_sha256: ref.index_sha256 ?? upDoc.index_sha256 ?? null,
-      };
-    }
-
-    return {
-      mode: 'verified_analysis',
-      path: spec.auditPath ?? null,
-      sha256: manifestSha,
-      derived_from_sha256: spec.derivedFromSha256 ?? null,
-      snapshot_sha256: spec.snapshotSha256 ?? null,
-      method: spec.auditMethod ?? null,
-      anchor_marks: null,
-      analysis_artifacts: pinnedArtifacts,
-      derived_from_sources: spec.derivedFromSources,
-      ...(upstreamIndexObj ? { upstream_source_index: upstreamIndexObj } : {}),
-      ...(Array.isArray(spec.upstreamProvenance) ? { upstream_provenance: spec.upstreamProvenance } : {}),
-      ...(Array.isArray(spec.upstreamBlindSpots) ? { upstream_blind_spots: spec.upstreamBlindSpots } : {}),
-    };
-  }
-  if (skipped && isBlank(spec.auditPath)) {
-    return {
-      mode,
-      path: null,
-      sha256: null,
-      derived_from_sha256: null,
-      snapshot_sha256: null,
-      method: spec.auditMethod ?? null,
-      anchor_marks: spec.anchorMarks ?? null,
-    };
-  }
-  const auditPath = spec.auditPath;
-  if (isBlank(auditPath)) {
-    cliFail(`${errPrefix}mode=${mode} 时必须传入 audit_path`);
-  }
-  const absAudit = resolve(indexDir, auditPath);
-  if (!existsSync(absAudit) || !statSync(absAudit).isFile()) {
-    cliFail(`${errPrefix}派生层文件不存在：${auditPath}`);
-  }
-  const snapshotSha = spec.snapshotSha256 ?? null;
-  if (snapshotSha !== null && !SHA256_RE.test(snapshotSha)) {
-    cliFail(`${errPrefix}snapshot_sha256 必须是 64 位小写十六进制`);
-  }
-  const explicitDerived = spec.derivedFromSha256;
-  if (explicitDerived !== undefined && explicitDerived !== null && !SHA256_RE.test(explicitDerived)) {
-    cliFail(`${errPrefix}derived_from_sha256 必须是 64 位小写十六进制`);
-  }
-  const derivedFrom = explicitDerived ?? (skipped ? null : originSha256);
-  let pinnedRepairedArtifacts = null;
-  if ((mode === 'normalized_corpus' || mode === 'normalized_table') && spec.analysisArtifacts !== undefined && spec.analysisArtifacts !== null) {
-    if (!Array.isArray(spec.analysisArtifacts)) {
-      cliFail(`${errPrefix}analysis_artifacts 必须是 JSON 数组或 null`);
-    }
-    if (spec.analysisArtifacts.length > 0) {
-      if (spec.provenance !== 'source') {
-        cliFail(`${errPrefix}repaired_origin_invalid_provenance: 声明修复溯源产物时未改动原件 provenance 必须为 "source"`);
-      }
-      pinnedRepairedArtifacts = [];
-      for (let i = 0; i < spec.analysisArtifacts.length; i += 1) {
-        const art = normalizeArtifactSpec(spec.analysisArtifacts[i]);
-        if (!art || isBlank(art.path)) {
-          cliFail(`${errPrefix}analysis_artifacts[${i}] 必须提供有效相对路径`);
-        }
-        const absArt = resolve(indexDir, art.path);
-        if (!existsSync(absArt) || !statSync(absArt).isFile()) {
-          cliFail(`${errPrefix}修复溯源产物不存在：${art.path}`);
-        }
-        if (art.sha256 !== null && art.sha256 !== undefined && !SHA256_RE.test(String(art.sha256))) {
-          cliFail(`${errPrefix}analysis_artifacts[${i}].sha256 必须是 64 位小写十六进制`);
-        }
-        const artSha = await sha256FileStream(absArt);
-        if (art.sha256 && art.sha256 !== artSha) {
-          cliFail(`${errPrefix}修复溯源产物 sha256 与磁盘文件不一致：${art.path}`);
-        }
-        if (art.role === REPAIR_ARTIFACT_ROLES.LOG && isBlank(readFileSync(absArt, 'utf8'))) {
-          cliFail(`${errPrefix}repaired_log_empty: 修复日志不能为空文件：${art.path}`);
-        }
-        if (art.role === REPAIR_ARTIFACT_ROLES.WORKING_FILE && absOrigin && safeRealpath(absArt) === safeRealpath(absOrigin)) {
-          cliFail(`${errPrefix}repaired_origin_in_place_mutation: 修复工作文件与未改动原件指向同一文件（禁止原地改原件）：${art.path}`);
-        }
-        pinnedRepairedArtifacts.push({
-          ...(art.role ? { role: art.role } : {}),
-          path: art.path,
-          sha256: artSha,
-        });
-      }
-      const roleSet = new Set(pinnedRepairedArtifacts.map((a) => a.role).filter(Boolean));
-      if (!roleSet.has(REPAIR_ARTIFACT_ROLES.WORKING_FILE)) {
-        cliFail(`${errPrefix}repaired_working_file_missing: 修复溯源产物缺少 ${REPAIR_ARTIFACT_ROLES.WORKING_FILE}`);
-      }
-      if (!roleSet.has(REPAIR_ARTIFACT_ROLES.SCRIPT)) {
-        cliFail(`${errPrefix}repaired_script_missing: 修复溯源产物缺少 ${REPAIR_ARTIFACT_ROLES.SCRIPT}`);
-      }
-      if (!roleSet.has(REPAIR_ARTIFACT_ROLES.LOG)) {
-        cliFail(`${errPrefix}repaired_log_missing: 修复溯源产物缺少 ${REPAIR_ARTIFACT_ROLES.LOG}`);
-      }
-    }
-  }
-  return {
-    mode,
-    path: auditPath,
-    sha256: await sha256FileStream(absAudit),
-    derived_from_sha256: derivedFrom,
-    snapshot_sha256: snapshotSha,
-    method: spec.auditMethod ?? null,
-    anchor_marks: spec.anchorMarks ?? null,
-    ...(pinnedRepairedArtifacts && pinnedRepairedArtifacts.length > 0
-      ? { analysis_artifacts: pinnedRepairedArtifacts }
-      : {}),
-  };
-}
-
-function flagsToSpec(flags) {
-  return {
-    sourceId: strFlag(flags, '--id'),
-    originRel: strFlag(flags, '--path'),
-    originUrl: strFlag(flags, '--url'),
-    acquisition: parseJsonFlag(flags, '--acquisition'),
-    kind: strFlag(flags, '--kind'),
-    coverageStatus: strFlag(flags, '--coverage') ?? 'full',
-    provenance: strFlag(flags, '--provenance'),
-    role: strFlag(flags, '--role'),
-    evidenceRole: strFlag(flags, '--evidence-role'),
-    readScope: strFlag(flags, '--read-scope') ?? null,
-    gapScope: strFlag(flags, '--gap-scope') ?? null,
-    reason: strFlag(flags, '--reason') ?? null,
-    impact: strFlag(flags, '--impact') ?? strFlag(flags, '--impact-if-incomplete') ?? null,
-    counts: parseJsonFlag(flags, '--counts') ?? null,
-    anchors: parseJsonFlag(flags, '--anchors'),
-    conflicts: parseJsonFlag(flags, '--conflicts'),
-    analysisUnit: strFlag(flags, '--analysis-unit'),
-    notes: strFlag(flags, '--notes'),
-    mode: strFlag(flags, '--mode'),
-    auditPath: strFlag(flags, '--audit-path'),
-    auditMethod: strFlag(flags, '--audit-method'),
-    anchorMarks: strFlag(flags, '--anchor-marks'),
-    snapshotSha256: strFlag(flags, '--snapshot-sha256'),
-    derivedFromSha256: strFlag(flags, '--derived-from-sha256'),
-    analysisArtifacts: parseJsonFlag(flags, '--analysis-artifacts'),
-    derivedFromSources: parseJsonFlag(flags, '--derived-from-sources'),
-    upstreamSourceIndex: strFlag(flags, '--upstream-source-index'),
-  };
-}
-
-function normalizeBatchItem(raw, idx) {
-  const errPrefix = `batch[${idx}] `;
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    cliFail(`${errPrefix}必须是 JSON 对象`);
-  }
-  const covObj = raw.coverage && typeof raw.coverage === 'object' && !Array.isArray(raw.coverage) ? raw.coverage : null;
-  const alObj = raw.audit_layer && typeof raw.audit_layer === 'object' && !Array.isArray(raw.audit_layer) ? raw.audit_layer : null;
-  const pickStr = (...vals) => {
-    for (const v of vals) {
-      if (v !== undefined && v !== null) return String(v);
-    }
-    return undefined;
-  };
-  let analysisArtifacts;
-  if (Object.prototype.hasOwnProperty.call(raw, 'analysis_artifacts')) {
-    analysisArtifacts = raw.analysis_artifacts;
-  } else if (Object.prototype.hasOwnProperty.call(raw, 'analysis-artifacts')) {
-    analysisArtifacts = raw['analysis-artifacts'];
-  } else if (alObj && Object.prototype.hasOwnProperty.call(alObj, 'analysis_artifacts')) {
-    analysisArtifacts = alObj.analysis_artifacts;
-  }
-  return {
-    sourceId: pickStr(raw.id, raw.source_id),
-    originRel: pickStr(raw.path, raw.origin?.path),
-    originUrl: pickStr(raw.url, raw.origin?.url),
-    acquisition: raw.acquisition,
-    kind: pickStr(raw.kind),
-    coverageStatus: pickStr(covObj?.status, typeof raw.coverage === 'string' ? raw.coverage : undefined) ?? 'full',
-    provenance: pickStr(raw.provenance),
-    role: pickStr(raw.role),
-    evidenceRole: pickStr(raw.evidence_role, raw['evidence-role']),
-    readScope: pickStr(raw.read_scope, raw['read-scope'], covObj?.read_scope, raw.scope, covObj?.scope) ?? null,
-    gapScope: pickStr(raw.gap_scope, raw['gap-scope']) ?? null,
-    reason: pickStr(raw.reason, covObj?.reason) ?? null,
-    impact: pickStr(raw.impact, raw.impact_if_incomplete, raw['impact-if-incomplete'], covObj?.impact_if_incomplete) ?? null,
-    counts: raw.counts !== undefined ? raw.counts : (covObj?.counts !== undefined ? covObj.counts : null),
-    anchors: raw.anchors,
-    conflicts: raw.conflicts,
-    analysisUnit: pickStr(raw.analysis_unit, raw['analysis-unit']),
-    notes: pickStr(raw.notes),
-    mode: pickStr(raw.mode, alObj?.mode),
-    auditPath: pickStr(raw.audit_path, raw['audit-path'], alObj?.path),
-    auditMethod: pickStr(raw.audit_method, raw['audit-method'], alObj?.method),
-    anchorMarks: pickStr(raw.anchor_marks, raw['anchor-marks'], alObj?.anchor_marks),
-    snapshotSha256: pickStr(raw.snapshot_sha256, raw['snapshot-sha256'], alObj?.snapshot_sha256),
-    derivedFromSha256: pickStr(raw.derived_from_sha256, raw['derived-from-sha256'], alObj?.derived_from_sha256),
-    analysisArtifacts,
-    derivedFromSources: raw.derived_from_sources ?? raw['derived-from-sources'] ?? alObj?.derived_from_sources,
-    upstreamSourceIndex: raw.upstream_source_index ?? raw['upstream-source-index'] ?? alObj?.upstream_source_index,
-    upstreamProvenance: raw.upstream_provenance ?? alObj?.upstream_provenance,
-    upstreamBlindSpots: raw.upstream_blind_spots ?? alObj?.upstream_blind_spots,
-    errPrefix,
-  };
-}
-
-async function validateAndBuildEntry(indexDir, sourceRoot, spec, existingEntry = null) {
-  const errPrefix = spec.errPrefix || '';
-  const {
-    sourceId, originRel, originUrl, acquisition, kind, coverageStatus, provenance, role, evidenceRole,
-    readScope, gapScope, reason, impact, counts, anchors, conflicts, analysisUnit, notes,
-  } = spec;
-
-  if (isBlank(sourceId)) cliFail(`${errPrefix}register 必须提供 id / source_id`);
-  if (!isValidSourceId(sourceId)) {
-    cliFail(`${errPrefix}非法 source_id ${JSON.stringify(sourceId)}；仅允许 ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ 且不得含 ..`);
-  }
-  if (isBlank(originRel)) cliFail(`${errPrefix}register 必须提供 path`);
-  if (!VALID_KINDS.has(kind)) cliFail(`${errPrefix}register kind 非法：${JSON.stringify(kind)}；允许 ${[...VALID_KINDS].join(' | ')}`);
-  if (!VALID_COVERAGES.has(coverageStatus)) cliFail(`${errPrefix}register coverage 非法：${JSON.stringify(coverageStatus)}`);
-
-  const skipped = isSkippedCoverage(coverageStatus);
-  if (provenance !== undefined && !VALID_PROVENANCES.has(provenance)) {
-    cliFail(`${errPrefix}非法 provenance ${JSON.stringify(provenance)}；必须是 source | verified_derived | unverified_summary`);
-  }
-  if (!skipped && provenance === undefined) {
-    cliFail(`${errPrefix}provenance 为必填项（source | verified_derived | unverified_summary），非 unread/excluded 来源绝不允许缺省或静默伪造`);
-  }
-  const existingAl = existingEntry?.audit_layer ?? null;
-  const preserveExistingNormalizedLayer = Boolean(
-    existingEntry
-      && !skipped
-      && existingEntry.origin?.path === originRel
-      && (existingAl?.mode === 'normalized_corpus' || existingAl?.mode === 'normalized_table')
-      && (spec.mode === undefined || spec.mode === existingAl.mode),
-  );
-  const mode = spec.mode ?? (preserveExistingNormalizedLayer ? existingAl.mode : 'source_file');
-  if (provenance === 'verified_derived' && mode !== 'verified_analysis') {
-    cliFail(`${errPrefix}verified_derived_requires_verified_analysis: provenance=verified_derived 仅允许配对 --mode verified_analysis 使用`);
-  }
-  if (!skipped && mode === 'verified_analysis' && provenance === 'source') {
-    cliFail(`${errPrefix}verified_analysis_provenance_laundered: mode=verified_analysis 严禁声明 provenance=source，仅允许 verified_derived 或 unverified_summary`);
-  }
-  if (!skipped && isBlank(role)) {
-    cliFail(`${errPrefix}非 unread/excluded 来源必须提供非空 role`);
-  }
-  if (coverageStatus === 'partial' || coverageStatus === 'sampled') {
-    if (isBlank(readScope)) {
-      cliFail(`${errPrefix}coverage=${coverageStatus} 必须提供 --read-scope（已读/已覆盖范围）`);
-    }
-    if (isBlank(gapScope)) {
-      cliFail(`${errPrefix}coverage=${coverageStatus} 必须提供 --gap-scope（未读缺口范围，且绝不从 --read-scope 抄写）`);
-    }
-    if (isBlank(reason)) {
-      cliFail(`${errPrefix}coverage=${coverageStatus} 必须提供 --reason（未读全或抽样原因）`);
-    }
-    if (isBlank(impact)) {
-      cliFail(`${errPrefix}coverage=${coverageStatus} 必须提供 --impact（信息不全会让哪些判断不成立）`);
-    }
-  }
-  if (skipped && isBlank(reason)) {
-    cliFail(`${errPrefix}coverage=${coverageStatus} 必须提供 --reason`);
-  }
-  if (skipped && isBlank(impact)) {
-    cliFail(`${errPrefix}coverage=${coverageStatus} 必须提供 --impact（未纳入它会让哪些判断不成立）`);
-  }
-  if (!isBlank(gapScope) && (isBlank(reason) || isBlank(impact))) {
-    cliFail(`${errPrefix}提供 --gap-scope 时必须同时提供 --reason 与 --impact`);
-  }
-  if (acquisition !== undefined && acquisition !== null && (typeof acquisition !== 'object' || Array.isArray(acquisition))) {
-    cliFail(`${errPrefix}acquisition 必须是 JSON 对象`);
-  }
-
-  if (counts !== null && counts !== undefined) {
-    if (typeof counts !== 'object' || Array.isArray(counts)) cliFail(`${errPrefix}counts 必须是 JSON 对象`);
-    for (const [k, v] of Object.entries(counts)) {
-      if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) {
-        cliFail(`${errPrefix}counts.${k} 必须是非负整数`);
-      }
-    }
-  }
-  if (anchors !== undefined && !Array.isArray(anchors)) cliFail(`${errPrefix}anchors 必须是 JSON 数组`);
-  if (conflicts !== undefined && !Array.isArray(conflicts)) cliFail(`${errPrefix}conflicts 必须是 JSON 数组`);
-
-  let origin;
-  let absOrigin = null;
-  if (skipped) {
-    origin = { path: originRel, sha256: null, ...(!isBlank(originUrl) ? { url: originUrl } : {}) };
-  } else {
-    absOrigin = resolve(sourceRoot, originRel);
-    if (!existsSync(absOrigin) || !statSync(absOrigin).isFile()) {
-      cliFail(`${errPrefix}来源文件不存在：${absOrigin}`);
-    }
-    const st = statSync(absOrigin);
-    origin = {
-      path: originRel,
-      sha256: await sha256FileStream(absOrigin),
-      bytes: st.size,
-      ...(!isBlank(originUrl) ? { url: originUrl } : {}),
-    };
-  }
-
-  const effectiveSpec = preserveExistingNormalizedLayer
-    ? {
-        ...spec,
-        mode,
-        auditPath: spec.auditPath ?? existingAl.path,
-        auditMethod: spec.auditMethod ?? existingAl.method,
-        anchorMarks: spec.anchorMarks ?? existingAl.anchor_marks,
-        snapshotSha256: spec.snapshotSha256 ?? existingAl.snapshot_sha256,
-        analysisArtifacts: spec.analysisArtifacts !== undefined ? spec.analysisArtifacts : existingAl.analysis_artifacts,
-      }
-    : { ...spec, mode };
-  const effectiveAnchors = anchors !== undefined
-    ? anchors
-    : (preserveExistingNormalizedLayer && Array.isArray(existingEntry?.anchors) ? existingEntry.anchors : undefined);
-
-  const auditLayer = await buildAuditLayer(indexDir, effectiveSpec, { originSha256: origin.sha256, absOrigin, skipped }, errPrefix);
-  const entry = {
-    source_id: sourceId,
-    origin,
-    ...(acquisition !== undefined ? { acquisition } : {}),
-    kind,
-    ...(!isBlank(role) ? { role } : {}),
-    ...(provenance ? { provenance } : {}),
-    ...(!isBlank(evidenceRole) ? { evidence_role: evidenceRole } : {}),
-    audit_layer: auditLayer,
-    coverage: {
-      status: coverageStatus,
-      read_scope: readScope,
-      reason,
-      impact_if_incomplete: impact,
-      counts: counts ?? null,
-    },
-    ...(analysisUnit !== undefined ? { analysis_unit: analysisUnit } : {}),
-    ...(effectiveAnchors !== undefined ? { anchors: effectiveAnchors } : {}),
-    ...(conflicts !== undefined ? { conflicts } : {}),
-    ...(notes !== undefined ? { notes } : {}),
-  };
-
-  const blindSpot = !isBlank(gapScope) && !isBlank(reason) && !isBlank(impact)
-    ? { source_id: sourceId, gap_scope: gapScope, reason, impact }
-    : null;
-
-  return { entry, blindSpot };
-}
-
-function upsertBlindSpot(doc, bs) {
-  if (!Array.isArray(doc.blind_spots)) doc.blind_spots = [];
-  const targetScope = bs.gap_scope ?? bs.scope;
-  const idx = doc.blind_spots.findIndex(
-    (b) => (b.source_id ?? null) === (bs.source_id ?? null) && (b.gap_scope ?? b.scope) === targetScope,
-  );
-  if (idx >= 0) doc.blind_spots[idx] = bs;
-  else doc.blind_spots.push(bs);
-}
-
-function applyBuiltEntries(doc, builtList) {
-  if (!Array.isArray(doc.blind_spots)) doc.blind_spots = [];
-  for (const { entry, blindSpot } of builtList) {
-    const existingIdx = doc.sources.findIndex((s) => s.source_id === entry.source_id);
-    if (existingIdx >= 0) doc.sources[existingIdx] = entry;
-    else doc.sources.push(entry);
-    if (blindSpot) upsertBlindSpot(doc, blindSpot);
-  }
-}
-
-async function cmdRegister(argv, cwd) {
+async function cmdRegister(argv, cwd, stdin) {
   const parsed = parseStrictArgs(argv, {
-    booleans: ['--stamp', '--strict-files'],
-    values: [
-      '--id', '--path', '--kind', '--coverage', '--provenance', '--role', '--evidence-role',
-      '--read-scope', '--gap-scope', '--reason', '--impact', '--impact-if-incomplete',
-      '--counts', '--anchors', '--conflicts', '--analysis-unit', '--notes',
-      '--mode', '--audit-path', '--audit-method', '--anchor-marks',
-      '--snapshot-sha256', '--derived-from-sha256',
-      '--url', '--acquisition',
-      '--analysis-artifacts', '--derived-from-sources', '--upstream-source-index',
-      '--replace-ids',
-    ],
+    booleans: ['--stamp', '--strict-files', '--json-stdin'],
+    values: [...FLAT_REGISTER_FLAGS, '--json'],
+    deprecatedFlags: DEPRECATED_REGISTER_FLAGS,
   });
   if (parsed.help) return { code: 0, stdout: LEDGER_SUBCOMMAND_HELP.register.trimEnd() };
   const indexFile = parsed.positionals[0];
-  if (!indexFile) cliFail('用法：node fact-check.mjs ledger register <source-index.json> --id <id> --path <rel> --kind <kind> ...');
+  if (!indexFile) {
+    cliFail('用法：node fact-check.mjs ledger register <source-index.json> (--id <id> --path <rel> --provenance <p> ... | --json <file> | --json-stdin) [--stamp] [--strict-files]');
+  }
   const abs = resolve(cwd, indexFile);
   if (!existsSync(abs)) cliFail(`找不到来源台账文件：${abs}`);
 
-  const spec = flagsToSpec(parsed.flags);
-  const parsedIds = parseJsonFlag(parsed.flags, '--replace-ids');
-  let replaceIdSet = null;
-  if (parsedIds !== undefined) {
-    if (!Array.isArray(parsedIds) || !parsedIds.every((x) => typeof x === 'string' && x.trim().length > 0)) {
-      cliFail('--replace-ids 必须是非空字符串组成的 JSON 数组');
-    }
-    replaceIdSet = new Set(parsedIds.map((x) => x.trim()));
+  const jsonFile = strFlag(parsed.flags, '--json');
+  const useJsonStdin = Boolean(parsed.flags['--json-stdin']);
+  const hasFlatFlags = FLAT_REGISTER_FLAGS.some((k) => parsed.flags[k] !== undefined);
+
+  if (jsonFile !== undefined && useJsonStdin) {
+    cliFail('--json 与 --json-stdin 不能同时使用');
   }
-  const stamp = Boolean(parsed.flags['--stamp']);
-  const strictFiles = Boolean(parsed.flags['--strict-files']);
-  const updated = await withFileLock(abs, async () => {
-    const { doc } = readIndexFile(abs);
-    assertWritableLedger(doc);
-    if (replaceIdSet && replaceIdSet.size > 0) {
-      replaceIdSet.delete(spec.sourceId);
-      if (replaceIdSet.size > 0) {
-        doc.sources = (doc.sources || []).filter((s) => !replaceIdSet.has(s.source_id));
+  if ((jsonFile !== undefined || useJsonStdin) && hasFlatFlags) {
+    cliFail('--json / --json-stdin 规范 JSON 模式不能与平铺参数（--id / --path / --provenance 等）混用');
+  }
+
+  let specs;
+  let isSingleObjectOutput = true;
+  if (jsonFile !== undefined || useJsonStdin) {
+    let rawJson;
+    if (jsonFile !== undefined) {
+      const absJson = resolve(cwd, jsonFile);
+      if (!existsSync(absJson) || !statSync(absJson).isFile()) {
+        cliFail(`找不到规范登记 JSON 文件：${absJson}`);
       }
+      rawJson = readFileSync(absJson, 'utf8');
+    } else if (stdin !== undefined && stdin !== null) {
+      rawJson = String(stdin);
+    } else {
+      rawJson = readFileSync(0, 'utf8');
     }
-    const indexDir = dirname(abs);
-    const sourceRoot = resolve(indexDir, doc.source_root || '.');
-    const existingEntry = doc.sources.find((s) => s.source_id === spec.sourceId) ?? null;
-    const built = await validateAndBuildEntry(indexDir, sourceRoot, spec, existingEntry);
-    applyBuiltEntries(doc, [built]);
-    await validateWrittenVerifiedAnalysisLineage(doc, abs, [built], { strictFiles });
-    return writeDoc(abs, doc, { stamp, strictFiles });
-  });
-  return {
-    code: 0,
-    stdout: JSON.stringify({ ok: true, command: 'register', source_id: spec.sourceId, index_sha256: updated.index_sha256 }, null, 2),
-  };
-}
 
-async function cmdRegisterBatch(argv, cwd, stdin) {
-  const parsed = parseStrictArgs(argv, {
-    booleans: ['--stamp', '--strict-files'],
-    values: ['--batch-file'],
-  });
-  if (parsed.help) return { code: 0, stdout: LEDGER_SUBCOMMAND_HELP['register-batch'].trimEnd() };
-  const indexFile = parsed.positionals[0];
-  if (!indexFile) cliFail('用法：node fact-check.mjs ledger register-batch <source-index.json> [--batch-file <path>] [--stamp] [--strict-files]');
-  const abs = resolve(cwd, indexFile);
-  if (!existsSync(abs)) cliFail(`找不到来源台账文件：${abs}`);
-
-  const batchFile = strFlag(parsed.flags, '--batch-file');
-  let rawBatch;
-  if (batchFile !== undefined) {
-    const absBatch = resolve(cwd, batchFile);
-    if (!existsSync(absBatch) || !statSync(absBatch).isFile()) {
-      cliFail(`找不到批量登记文件：${absBatch}`);
+    let payload;
+    try {
+      payload = JSON.parse(rawJson);
+    } catch (e) {
+      cliFail(`register JSON 输入不是合法 JSON：${e.message}`);
     }
-    rawBatch = readFileSync(absBatch, 'utf8');
-  } else if (stdin !== undefined && stdin !== null) {
-    rawBatch = String(stdin);
+    if (Array.isArray(payload)) {
+      isSingleObjectOutput = false;
+      specs = payload.map((item, idx) => parseCanonicalRegisterItem(item, idx, true));
+    } else if (isPlainObject(payload)) {
+      isSingleObjectOutput = true;
+      specs = [parseCanonicalRegisterItem(payload, 0, false)];
+    } else {
+      cliFail('register --json / --json-stdin 输入必须是单个规范条目对象或对象数组');
+    }
   } else {
-    rawBatch = readFileSync(0, 'utf8');
+    specs = [flatFlagsToSpec(parsed.flags)];
   }
 
-  let items;
-  try {
-    items = JSON.parse(rawBatch);
-  } catch (e) {
-    cliFail(`register-batch 输入不是合法 JSON：${e.message}`);
-  }
-  if (!Array.isArray(items)) {
-    cliFail('register-batch 输入必须是 JSON 数组');
-  }
-
-  const specs = items.map((item, idx) => normalizeBatchItem(item, idx));
   const stamp = Boolean(parsed.flags['--stamp']);
   const strictFiles = Boolean(parsed.flags['--strict-files']);
+  const upsertedIds = new Set(specs.map((s) => s.sourceId));
+  const replaceCandidates = new Set();
+  for (const s of specs) {
+    for (const rid of s.replaces) {
+      if (!upsertedIds.has(rid)) replaceCandidates.add(rid);
+    }
+  }
+
+  let actuallyReplaced = [];
   const updated = await withFileLock(abs, async () => {
     const { doc } = readIndexFile(abs);
     assertWritableLedger(doc);
     const indexDir = dirname(abs);
     const sourceRoot = resolve(indexDir, doc.source_root || '.');
+    const existingIds = new Set(doc.sources.map((s) => s.source_id));
+    const effectiveRemoveSet = new Set([...replaceCandidates].filter((id) => existingIds.has(id)));
+    actuallyReplaced = [...effectiveRemoveSet];
+
     const workingById = new Map(doc.sources.map((s) => [s.source_id, s]));
+    const existingBlindSpots = Array.isArray(doc.blind_spots) ? doc.blind_spots : [];
     const builtList = [];
     for (const spec of specs) {
-      const built = await validateAndBuildEntry(indexDir, sourceRoot, spec, workingById.get(spec.sourceId) ?? null);
+      const built = await validateAndBuildEntry(
+        indexDir,
+        sourceRoot,
+        spec,
+        workingById.get(spec.sourceId) ?? null,
+        existingBlindSpots,
+      );
       workingById.set(built.entry.source_id, built.entry);
       builtList.push(built);
     }
-    applyBuiltEntries(doc, builtList);
-    await validateWrittenVerifiedAnalysisLineage(doc, abs, builtList, { strictFiles });
-    return writeDoc(abs, doc, { stamp, strictFiles });
+
+    const nextDoc = {
+      ...doc,
+      sources: doc.sources.filter((s) => !effectiveRemoveSet.has(s.source_id)),
+      blind_spots: existingBlindSpots.filter((b) => !effectiveRemoveSet.has(b.source_id)),
+    };
+    applyBuiltEntries(nextDoc, builtList);
+    assertRemovableSourceIds(nextDoc.sources, effectiveRemoveSet);
+    await validateWrittenVerifiedAnalysisLineage(nextDoc, abs, builtList, { strictFiles });
+    return writeDoc(abs, nextDoc, { stamp, strictFiles });
+  });
+
+  const out = {
+    ok: true,
+    command: 'register',
+    ...(isSingleObjectOutput && specs.length === 1 ? { source_id: specs[0].sourceId } : {}),
+    count: specs.length,
+    source_ids: specs.map((s) => s.sourceId),
+    ...(actuallyReplaced.length > 0 ? { replaced_ids: actuallyReplaced } : {}),
+    index_sha256: updated.index_sha256,
+  };
+  return { code: 0, stdout: JSON.stringify(out, null, 2) };
+}
+
+async function cmdRemove(argv, cwd) {
+  const parsed = parseStrictArgs(argv, {
+    booleans: ['--stamp', '--strict-files'],
+    multiValues: ['--id'],
+  });
+  if (parsed.help) return { code: 0, stdout: LEDGER_SUBCOMMAND_HELP.remove.trimEnd() };
+  const indexFile = parsed.positionals[0];
+  const rawIds = listFlag(parsed.flags, '--id');
+  if (!indexFile || rawIds.length === 0) {
+    cliFail('用法：node fact-check.mjs ledger remove <source-index.json> --id <source_id>... [--stamp] [--strict-files]');
+  }
+  for (const id of rawIds) {
+    if (!isValidSourceId(id)) cliFail(`非法 source_id：${JSON.stringify(id)}`);
+  }
+  const abs = resolve(cwd, indexFile);
+  if (!existsSync(abs)) cliFail(`找不到来源台账文件：${abs}`);
+
+  const removeSet = new Set(rawIds);
+  const stamp = Boolean(parsed.flags['--stamp']);
+  const strictFiles = Boolean(parsed.flags['--strict-files']);
+
+  const updated = await withFileLock(abs, async () => {
+    const { doc } = readIndexFile(abs);
+    assertWritableLedger(doc);
+    const existingIds = new Set(doc.sources.map((s) => s.source_id));
+    const missing = [...removeSet].filter((id) => !existingIds.has(id));
+    if (missing.length > 0) {
+      cliFail(`source_id_not_found: 来源台账中不存在待移除的 source_id：${missing.join(', ')}`);
+    }
+    const remainingSources = doc.sources.filter((s) => !removeSet.has(s.source_id));
+    assertRemovableSourceIds(remainingSources, removeSet);
+
+    const nextDoc = {
+      ...doc,
+      sources: remainingSources,
+      blind_spots: (doc.blind_spots || []).filter((b) => !removeSet.has(b.source_id)),
+    };
+    return writeDoc(abs, nextDoc, { stamp, strictFiles });
   });
 
   return {
     code: 0,
     stdout: JSON.stringify({
       ok: true,
-      command: 'register-batch',
-      count: specs.length,
-      source_ids: specs.map((s) => s.sourceId),
+      command: 'remove',
+      removed_ids: [...removeSet],
+      remaining_sources: updated.sources.length,
       index_sha256: updated.index_sha256,
     }, null, 2),
   };
@@ -1650,6 +1876,7 @@ async function cmdBlindSpot(argv, cwd) {
   const parsed = parseStrictArgs(argv, {
     booleans: ['--stamp', '--strict-files'],
     values: ['--source-id', '--gap-scope', '--reason', '--impact'],
+    deprecatedFlags: DEPRECATED_SCOPE_FLAGS,
   });
   if (parsed.help) return { code: 0, stdout: LEDGER_SUBCOMMAND_HELP['blind-spot'].trimEnd() };
   const indexFile = parsed.positionals[0];
@@ -1683,14 +1910,14 @@ async function cmdBlindSpot(argv, cwd) {
 async function cmdImportAnalysis(argv, cwd) {
   const parsed = parseStrictArgs(argv, {
     booleans: ['--stamp', '--strict-files'],
-    values: ['--manifest', '--from-analysis', '--id', '--provenance', '--role'],
+    values: ['--manifest', '--from-analysis', '--id', '--provenance'],
   });
   if (parsed.help) return { code: 0, stdout: LEDGER_SUBCOMMAND_HELP['import-analysis'].trimEnd() };
   const indexFile = parsed.positionals[0];
   const manifestOpt = strFlag(parsed.flags, '--manifest');
   const fromAnalysisOpt = strFlag(parsed.flags, '--from-analysis');
   if (!indexFile || (!manifestOpt && !fromAnalysisOpt)) {
-    cliFail('用法：node fact-check.mjs ledger import-analysis <source-index.json> (--manifest <verified-analysis.json> | --from-analysis <run-dir>) [--stamp]');
+    cliFail('用法：node fact-check.mjs ledger import-analysis <source-index.json> (--manifest <verified-analysis.json> | --from-analysis <run-dir>) [--id <id>] [--provenance <level>] [--stamp] [--strict-files]');
   }
 
   let absManifest = resolve(cwd, manifestOpt ?? fromAnalysisOpt);
@@ -1722,8 +1949,9 @@ async function cmdImportAnalysis(argv, cwd) {
   if (!Array.isArray(manifest.derived_from_sources) || manifest.derived_from_sources.length === 0) {
     cliFail('verified-analysis 清单缺少非空 derived_from_sources');
   }
-  if (!Array.isArray(manifest.analysis_artifacts) || manifest.analysis_artifacts.length === 0) {
-    cliFail('verified-analysis 清单缺少非空 analysis_artifacts');
+  const rawManifestArtifacts = Array.isArray(manifest.artifacts) ? manifest.artifacts : null;
+  if (!rawManifestArtifacts || rawManifestArtifacts.length === 0) {
+    cliFail('verified-analysis 清单缺少非空 artifacts');
   }
 
   const absReport = resolve(manifestDir, manifest.report_path);
@@ -1789,7 +2017,6 @@ async function cmdImportAnalysis(argv, cwd) {
   const stamp = Boolean(parsed.flags['--stamp']);
   const strictFiles = Boolean(parsed.flags['--strict-files']);
 
-  // Deduplicate transitive blind spots that share identical (gap_scope, reason, impact)
   const inheritedRawSpots = [];
   const seenBodyKeys = new Set();
   for (const b of rawCollectedSpots) {
@@ -1799,6 +2026,13 @@ async function cmdImportAnalysis(argv, cwd) {
     inheritedRawSpots.push(b);
   }
 
+  const importedMeta = {
+    ...(isPlainObject(manifest.meta) ? manifest.meta : {}),
+    ...(manifest.kind !== undefined ? { kind: manifest.kind } : {}),
+    ...(manifest.role !== undefined ? { role: manifest.role } : {}),
+    ...(manifest.counts !== undefined ? { counts: manifest.counts } : {}),
+  };
+
   const updated = await withFileLock(absTarget, async () => {
     const { doc } = readIndexFile(absTarget);
     assertWritableLedger(doc);
@@ -1807,20 +2041,21 @@ async function cmdImportAnalysis(argv, cwd) {
     const relOrigin = toPosixRelative(targetSourceRoot, absReport);
     const relManifest = toPosixRelative(targetDir, absManifest);
     const relUpIdx = toPosixRelative(targetDir, absUpIdx);
-    const relArtifacts = manifest.analysis_artifacts.map((item) => {
-      const norm = normalizeArtifactSpec(item);
-      if (!norm || isBlank(norm.path)) cliFail('manifest.analysis_artifacts 包含无效条目');
-      const absArt = resolve(manifestDir, norm.path);
+    const relArtifacts = rawManifestArtifacts.map((item) => {
+      const artPath = typeof item === 'string' ? item : item?.path;
+      if (isBlank(artPath)) cliFail('manifest.artifacts 包含无效条目');
+      const absArt = resolve(manifestDir, artPath);
       return {
         path: toPosixRelative(targetDir, absArt),
-        ...(norm.role ? { role: norm.role } : {}),
+        ...(isPlainObject(item) && typeof item.non_empty === 'boolean' ? { non_empty: item.non_empty } : {}),
+        ...(isPlainObject(item) && typeof item.role === 'string' && !isBlank(item.role) ? { role: item.role } : {}),
       };
     });
 
     const targetSourceIds = new Set(doc.sources.map((s) => s.source_id));
     const inheritedSpots = inheritedRawSpots.map((b) => ({
       source_id: b.source_id ? (targetSourceIds.has(b.source_id) ? b.source_id : sourceId) : null,
-      gap_scope: b.gap_scope ?? b.scope,
+      gap_scope: b.gap_scope,
       reason: b.reason,
       impact: b.impact,
     }));
@@ -1828,32 +2063,34 @@ async function cmdImportAnalysis(argv, cwd) {
     const built = await validateAndBuildEntry(targetDir, targetSourceRoot, {
       sourceId,
       originRel: relOrigin,
-      kind: manifest.kind ?? 'document',
-      coverageStatus: 'full',
+      expectedOriginSha256: null,
       provenance: finalProv,
-      role: strFlag(parsed.flags, '--role') ?? manifest.role ?? '已验证分析报告',
-      readScope: null,
-      gapScope: null,
-      reason: null,
-      impact: null,
-      counts: manifest.counts ?? null,
-      mode: 'verified_analysis',
-      auditPath: relManifest,
-      auditMethod: manifest.method ?? 'verified_analysis',
-      analysisArtifacts: relArtifacts,
-      derivedFromSources: manifest.derived_from_sources,
-      upstreamSourceIndex: { path: relUpIdx, index_sha256: upDoc.index_sha256 ?? null },
-      upstreamProvenance: upstreamProvs,
-      upstreamBlindSpots: inheritedRawSpots.map((b) => ({
-        source_id: b.source_id ?? null,
-        gap_scope: b.gap_scope ?? b.scope,
-        reason: b.reason,
-        impact: b.impact,
-      })),
+      coverage: { status: 'full', read_scope: null, reason: null, impact_if_incomplete: null },
+      hasAuditLayer: true,
+      auditLayerSpec: {
+        mode: 'verified_analysis',
+        path: relManifest,
+        method: manifest.method ?? 'verified_analysis',
+        artifacts: relArtifacts,
+        derived_from_sources: manifest.derived_from_sources,
+        upstream_source_index: { path: relUpIdx, index_sha256: upDoc.index_sha256 ?? null },
+        upstream_provenance: upstreamProvs,
+        upstream_blind_spots: inheritedRawSpots.map((b) => ({
+          source_id: b.source_id ?? null,
+          gap_scope: b.gap_scope,
+          reason: b.reason,
+          impact: b.impact,
+        })),
+      },
+      hasMeta: Object.keys(importedMeta).length > 0,
+      meta: Object.keys(importedMeta).length > 0 ? importedMeta : undefined,
+      blindSpots: inheritedSpots,
+      replaces: [],
+      fromFlatFlags: false,
+      errPrefix: '',
     });
 
     applyBuiltEntries(doc, [built]);
-    for (const bs of inheritedSpots) upsertBlindSpot(doc, bs);
     return writeDoc(absTarget, doc, { stamp, strictFiles });
   });
 
@@ -1868,21 +2105,6 @@ async function cmdImportAnalysis(argv, cwd) {
       index_sha256: updated.index_sha256,
     }, null, 2),
   };
-}
-
-async function cmdStamp(argv, cwd) {
-  const parsed = parseStrictArgs(argv, {
-    booleans: ['--strict-files', '--text'],
-  });
-  if (parsed.help) return { code: 0, stdout: LEDGER_SUBCOMMAND_HELP.stamp.trimEnd() };
-  const indexFile = parsed.positionals[0];
-  if (!indexFile) cliFail('用法：node fact-check.mjs ledger stamp <source-index.json> [--strict-files] [--text]');
-  const abs = resolve(cwd, indexFile);
-  if (!existsSync(abs)) cliFail(`找不到文件：${abs}`);
-  const strictFiles = Boolean(parsed.flags['--strict-files']);
-  const text = Boolean(parsed.flags['--text']);
-  const result = await validateSourceIndexFile(abs, { strictFiles, stamp: true, text });
-  return { code: result.valid ? 0 : 1, stdout: formatSourceIndexReport(result, text), stderr: result.stderr ?? null };
 }
 
 async function cmdValidate(argv, cwd) {
@@ -1912,15 +2134,21 @@ export async function runLedgerCommand(argv, options = {}) {
   if (!sub || sub === '--help' || sub === '-h' || sub === 'help') {
     return { code: 0, stdout: LEDGER_HELP.trimEnd() };
   }
+  if (sub === 'register-batch') {
+    cliFail(`子命令 ledger register-batch 已退役；请改用 ledger register <source-index.json> --json <file> 或 --json-stdin（单条对象或数组原子写入）\n\n${LEDGER_HELP.trimEnd()}`);
+  }
+  if (sub === 'stamp') {
+    cliFail(`子命令 ledger stamp 已退役；请改用 ledger validate <source-index.json> --stamp\n\n${LEDGER_HELP.trimEnd()}`);
+  }
   if (!LEDGER_SUBCOMMAND_HELP[sub]) {
     cliFail(`未知 ledger 子命令：${sub}\n\n${LEDGER_HELP.trimEnd()}`);
   }
   if (sub === 'init') return cmdInit(rest, cwd);
-  if (sub === 'register') return cmdRegister(rest, cwd);
-  if (sub === 'register-batch') return cmdRegisterBatch(rest, cwd, options.stdin);
+  if (sub === 'register') return cmdRegister(rest, cwd, options.stdin);
+  if (sub === 'remove') return cmdRemove(rest, cwd);
   if (sub === 'blind-spot') return cmdBlindSpot(rest, cwd);
+  if (sub === 'extract') return runExtractCommand(rest, options);
   if (sub === 'import-analysis') return cmdImportAnalysis(rest, cwd);
-  if (sub === 'stamp') return cmdStamp(rest, cwd);
   if (sub === 'validate') return cmdValidate(rest, cwd);
   cliFail(`未知 ledger 子命令：${sub}`);
 }

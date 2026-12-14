@@ -28,7 +28,7 @@ function tryParseJson(stdout) {
  * 以与 `node scripts/fact-check.mjs <...argv>` 100% 等价的行为在当前进程内执行命令。
  *
  * @param {string[]} argv CLI 参数数组（不含 node 与脚本路径）
- * @param {{ cwd?: string, stdin?: string }} [options]
+ * @param {{ cwd?: string, stdin?: string, env?: NodeJS.ProcessEnv }} [options]
  * @returns {Promise<{ status: number, stdout: string, stderr: string, json: any }>}
  */
 export async function runFactCheck(argv, options = {}) {

@@ -63,7 +63,7 @@ test('api.mjs exports semver-stable programmatic entry and typed command helpers
   assert.equal(typeof api.runGate, 'function');
 });
 
-test('ESM API and CLI subprocess produce 100% identical status, stdout, stderr, and JSON across ledger/surface/audit/gate', async () => {
+test('ESM API and CLI subprocess produce 100% identical status, stdout, stderr, and JSON across v4.0 ledger/surface/audit/gate', async () => {
   const { runFactCheck, runLedger, runSurface, runAudit, runGate } = await import(FACT_CHECK_API);
   const cliDir = setupFixtureDir('fc-parity-cli-');
   const esmDir = setupFixtureDir('fc-parity-esm-');
@@ -103,8 +103,15 @@ test('ESM API and CLI subprocess produce 100% identical status, stdout, stderr, 
       return { cliRes, apiRes };
     };
 
-    // 1. Help & CLI error exit code 2
+    // 1. Help, retired commands & CLI error exit code 2
     await assertParity('root --help', ['--help']);
+    await assertParity('ledger --help', ['ledger', '--help']);
+    await assertParity('ledger extract --help', ['ledger', 'extract', '--help']);
+    await assertParity('audit --help', ['audit', '--help']);
+    await assertParity('audit init --help', ['audit', 'init', '--help']);
+    await assertParity('gate --help', ['gate', '--help']);
+    await assertParity('retired register-batch', ['ledger', 'register-batch', '<DIR>/source-index.json']);
+    await assertParity('retired stamp', ['ledger', 'stamp', '<DIR>/source-index.json']);
     await assertParity('unknown flag', ['ledger', 'validate', '--bogus-flag', '<DIR>/source-index.json']);
     await assertParity('unknown command', ['nonexistent-cmd']);
 
@@ -118,65 +125,100 @@ test('ESM API and CLI subprocess produce 100% identical status, stdout, stderr, 
     // 3. ledger register (failure: missing --provenance)
     await assertParity(
       'ledger register missing provenance',
-      ['ledger', 'register', '<DIR>/source-index.json', '--id', 'src-survey', '--path', 'survey.md', '--kind', 'document', '--role', '调研'],
+      ['ledger', 'register', '<DIR>/source-index.json', '--id', 'src-survey', '--path', 'survey.md'],
     );
 
-    // 4. ledger register (valid)
+    // 4. ledger register (valid slim flat flags)
     await assertParity(
-      'ledger register valid',
+      'ledger register valid flat',
       [
         'ledger', 'register', '<DIR>/source-index.json',
-        '--id', 'src-survey', '--path', 'survey.md', '--kind', 'document',
-        '--role', '主调研', '--provenance', 'source', '--stamp',
+        '--id', 'src-survey', '--path', 'survey.md', '--provenance', 'source', '--stamp',
       ],
       { esmFn: runLedger, esmArgv: [
         'register', '<DIR>/source-index.json',
-        '--id', 'src-survey', '--path', 'survey.md', '--kind', 'document',
-        '--role', '主调研', '--provenance', 'source', '--stamp',
+        '--id', 'src-survey', '--path', 'survey.md', '--provenance', 'source', '--stamp',
       ] },
     );
 
-    // 5. ledger register-batch via stdin (zero subprocess, no fd 0 blocking!)
+    // 5. ledger register --json-stdin (canonical single object + array, zero subprocess, no fd 0 blocking!)
     const batchPayload = JSON.stringify([
       {
-        id: 'src-extra',
-        path: 'extra.md',
-        kind: 'document',
-        role: '补充材料',
+        source_id: 'src-extra',
+        origin: { path: 'extra.md' },
         provenance: 'source',
-        coverage: 'partial',
-        read_scope: '仅正文',
-        gap_scope: '附录未读',
-        reason: '附录未提供',
-        impact: '分区域门店数不可核对',
+        coverage: {
+          status: 'partial',
+          read_scope: '仅正文',
+          reason: '附录未提供',
+          impact_if_incomplete: '分区域门店数不可核对',
+        },
+        meta: { kind: 'document', role: '补充材料' },
+        blind_spot: {
+          gap_scope: '附录未读',
+          reason: '附录未提供',
+          impact: '分区域门店数不可核对',
+        },
       },
     ]);
     await assertParity(
-      'ledger register-batch stdin',
-      ['ledger', 'register-batch', '<DIR>/source-index.json'],
+      'ledger register --json-stdin array',
+      ['ledger', 'register', '<DIR>/source-index.json', '--json-stdin'],
       { stdin: batchPayload },
     );
 
-    // 5b. ledger register-batch via --batch-file (relative path resolved via cwd)
-    const batchFilePayload = JSON.stringify([
-      {
-        id: 'src-unread',
-        path: 'unread-book.pdf',
-        kind: 'document',
-        role: '未读参考书',
-        provenance: 'source',
-        coverage: 'unread',
+    // 5b. ledger register --json <file> (relative path resolved via cwd, single canonical object)
+    const jsonFilePayload = JSON.stringify({
+      source_id: 'src-unread',
+      origin: { path: 'unread-book.pdf' },
+      coverage: {
+        status: 'unread',
+        reason: '本轮时间有限',
+        impact_if_incomplete: '缺少长周期历史对比',
+      },
+      meta: { kind: 'document', role: '未读参考书' },
+      blind_spot: {
         gap_scope: '全书未读',
         reason: '本轮时间有限',
         impact: '缺少长周期历史对比',
       },
-    ]);
-    writeFileSync(join(cliDir, 'batch-unread.json'), batchFilePayload, 'utf8');
-    writeFileSync(join(esmDir, 'batch-unread.json'), batchFilePayload, 'utf8');
+    });
+    writeFileSync(join(cliDir, 'reg-unread.json'), jsonFilePayload, 'utf8');
+    writeFileSync(join(esmDir, 'reg-unread.json'), jsonFilePayload, 'utf8');
     await assertParity(
-      'ledger register-batch --batch-file',
-      ['ledger', 'register-batch', 'source-index.json', '--batch-file', 'batch-unread.json'],
-      { useCwd: true, esmFn: runLedger, esmArgv: ['register-batch', 'source-index.json', '--batch-file', 'batch-unread.json'] },
+      'ledger register --json <file>',
+      ['ledger', 'register', 'source-index.json', '--json', 'reg-unread.json'],
+      { useCwd: true, esmFn: runLedger, esmArgv: ['register', 'source-index.json', '--json', 'reg-unread.json'] },
+    );
+
+    // 5c. Declarative replaces[] + ledger remove parity
+    await assertParity(
+      'ledger register --json-stdin with temp entry',
+      ['ledger', 'register', '<DIR>/source-index.json', '--json-stdin'],
+      {
+        stdin: JSON.stringify({
+          source_id: 'src-obsolete',
+          origin: { path: 'extra.md' },
+          provenance: 'source',
+        }),
+      },
+    );
+    await assertParity(
+      'ledger register --json-stdin replaces[] swap',
+      ['ledger', 'register', '<DIR>/source-index.json', '--json-stdin'],
+      {
+        stdin: JSON.stringify({
+          source_id: 'src-temp-v2',
+          origin: { path: 'extra.md' },
+          provenance: 'source',
+          replaces: ['src-obsolete'],
+        }),
+      },
+    );
+    await assertParity(
+      'ledger remove --id',
+      ['ledger', 'remove', '<DIR>/source-index.json', '--id', 'src-temp-v2'],
+      { esmFn: runLedger, esmArgv: ['remove', '<DIR>/source-index.json', '--id', 'src-temp-v2'] },
     );
 
     // 6. ledger blind-spot
@@ -188,22 +230,37 @@ test('ESM API and CLI subprocess produce 100% identical status, stdout, stderr, 
       ],
     );
 
-    // 7. ledger stamp (verifies stderr message captured cleanly & parity!)
+    // 7. ledger validate --stamp (verifies stderr message captured cleanly & parity!)
     await assertParity(
-      'ledger stamp',
-      ['ledger', 'stamp', '<DIR>/source-index.json', '--strict-files'],
+      'ledger validate --stamp',
+      ['ledger', 'validate', '<DIR>/source-index.json', '--strict-files', '--stamp'],
     );
 
     // 8. ledger validate (JSON & --text)
     await assertParity('ledger validate json', ['ledger', 'validate', '<DIR>/source-index.json', '--strict-files']);
     await assertParity('ledger validate text', ['ledger', 'validate', '<DIR>/source-index.json', '--strict-files', '--text']);
 
-    // 9. surface (same dir exact byte-for-byte hash parity + twin dirs with --out)
+    // 9. surface (fact-surface/2.0.0: standalone & diff modes, --out, --text, byte-for-byte hash parity)
     const sameDirCliSurf = runCliSubprocess(['surface', 'deliverable.md', '--source-index', 'source-index.json'], { cwd: cliDir });
     const sameDirApiSurf = await runSurface(['deliverable.md', '--source-index', 'source-index.json'], { cwd: cliDir });
     assert.equal(sameDirApiSurf.status, sameDirCliSurf.status);
     assert.equal(sameDirApiSurf.stdout, sameDirCliSurf.stdout, 'same-dir surface stdout + surface_sha256 must be byte-for-byte identical');
     assert.equal(sameDirApiSurf.stderr, sameDirCliSurf.stderr);
+    assert.equal(sameDirApiSurf.json.contract_version, 'fact-surface/2.0.0');
+    assert.equal(sameDirApiSurf.json.candidates, undefined);
+
+    const { apiRes: standaloneSurf } = await assertParity(
+      'surface standalone (without --source-index)',
+      ['surface', 'deliverable.md'],
+      { useCwd: true, esmFn: runSurface, esmArgv: ['deliverable.md'], ignoreSurfaceSha: true },
+    );
+    assert.equal(standaloneSurf.json.contract_version, 'fact-surface/2.0.0');
+    assert.ok(Array.isArray(standaloneSurf.json.numbers));
+    await assertParity(
+      'surface standalone --text',
+      ['surface', '<DIR>/deliverable.md', '--text'],
+      { ignoreSurfaceSha: true },
+    );
 
     const { cliRes: cliSurf, apiRes: apiSurf } = await assertParity(
       'surface with source-index',
@@ -216,37 +273,75 @@ test('ESM API and CLI subprocess produce 100% identical status, stdout, stderr, 
       { ignoreSurfaceSha: true },
     );
 
-    // 10. audit (draft with pending -> pass with warning) and gate (pending -> fail; resolved -> pass)
+    // 10. audit init, audit (draft with pending -> pass with warning), and gate (pending -> fail; resolved -> pass)
+    await assertParity(
+      'audit init (scaffold with relative paths & 3 hashes)',
+      ['audit', 'init', 'deliverable.md', '--source-index', 'source-index.json', '--surface', 'surface.json', '--out', 'audit-scaffold.json', '--checker', 'parity-checker'],
+      {
+        useCwd: true,
+        esmFn: runAudit,
+        esmArgv: ['init', 'deliverable.md', '--source-index', 'source-index.json', '--surface', 'surface.json', '--out', 'audit-scaffold.json', '--checker', 'parity-checker'],
+        ignoreSurfaceSha: true,
+      },
+    );
+    const normalizeScaffold = (doc) => ({
+      ...doc,
+      source_index: { ...doc.source_index, read_at: '<ISO>' },
+      surface: { ...doc.surface, sha256: '<SURFACE_SHA>' },
+      checked_at: '<ISO>',
+    });
+    const cliScaffold = JSON.parse(readFileSync(join(cliDir, 'audit-scaffold.json'), 'utf8'));
+    const esmScaffold = JSON.parse(readFileSync(join(esmDir, 'audit-scaffold.json'), 'utf8'));
+    assert.deepEqual(
+      normalizeScaffold(esmScaffold),
+      normalizeScaffold(cliScaffold),
+      'audit init on-disk scaffold JSON must match between ESM and CLI',
+    );
+    // Unfilled scaffold fails audit identically
+    await assertParity('audit unfilled scaffold (fail)', ['audit', 'audit-scaffold.json'], {
+      useCwd: true,
+      esmFn: runAudit,
+      esmArgv: ['audit-scaffold.json'],
+    });
+
     const writeAuditFiles = (dir, surfDoc) => {
       const idxDoc = JSON.parse(readFileSync(join(dir, 'source-index.json'), 'utf8'));
       const u65 = surfDoc.unmatched_in_sources.find((u) => u.surface === '65');
       const base = {
-        contract_version: 'fact-audit/1.1.0',
+        contract_version: 'fact-audit/2.0.0',
         artifact: { path: 'deliverable.md', sha256: sha(readFileSync(join(dir, 'deliverable.md'))) },
-        source_index: { path: 'source-index.json', index_sha256: idxDoc.index_sha256, read_at: '2026-12-09' },
+        source_index: { path: 'source-index.json', index_sha256: idxDoc.index_sha256, read_at: '2026-12-14T00:00:00Z' },
         surface: { path: 'surface.json', sha256: surfDoc.surface_sha256, unmatched_count: surfDoc.unmatched_in_sources.length },
         checker: 'api-parity.test',
-        checked_at: '2026-12-09',
-        blind_spots: idxDoc.blind_spots,
-        suspects: [
+        checked_at: '2026-12-14T00:00:00Z',
+        findings: [],
+        orphan_notes: [
           {
-            id: u65.id,
+            surface_id: u65.id,
             surface: '65',
-            location: { line: u65.line },
-            kind: 'miscalc',
-            class: 'derived',
-            check: { op: 'pct', numerator: 78, denominator: 120, reported: '65%', recomputed: '65%', agrees: true },
+            line: u65.line,
+            category: 'derived',
+            check: { op: 'pct', numerator: 78, denominator: 120, reported: '65%' },
             evidence: { source_id: 'src-survey', anchor: { kind: 'line', value: '3' } },
-            verdict: 'correct',
-            decided_by: 'agent',
-            finding: '78/120=65%',
+            note: '78/120=65%',
           },
         ],
       };
       writeFileSync(join(dir, 'audit-ok.json'), JSON.stringify(base, null, 2));
       const pending = structuredClone(base);
-      pending.suspects[0].verdict = 'pending';
+      pending.findings.push({
+        id: 'f1',
+        surface: '2024 年销量 1020 台',
+        kind: 'drifting',
+        verdict: 'pending',
+      });
       writeFileSync(join(dir, 'audit-pending.json'), JSON.stringify(pending, null, 2));
+      writeFileSync(join(dir, 'audit-v11.json'), JSON.stringify({
+        contract_version: 'fact-audit/1.1.0',
+        artifact: base.artifact,
+        source_index: base.source_index,
+        suspects: [],
+      }, null, 2));
     };
 
     writeAuditFiles(cliDir, cliSurf.json);
@@ -268,6 +363,11 @@ test('ESM API and CLI subprocess produce 100% identical status, stdout, stderr, 
       esmArgv: ['audit-ok.json'],
     });
     await assertParity('gate valid --text', ['gate', '<DIR>/audit-ok.json', '--text']);
+    await assertParity('gate retired 1.1.0 (fail)', ['gate', 'audit-v11.json'], {
+      useCwd: true,
+      esmFn: runGate,
+      esmArgv: ['audit-v11.json'],
+    });
 
     // 11. ledger import-analysis parity
     const makeDownstream = (baseDir) => {
@@ -285,10 +385,10 @@ test('ESM API and CLI subprocess produce 100% identical status, stdout, stderr, 
           report_path: 'report.md',
           kind: 'document',
           role: '已验证分析',
-          method: 'test-box/v3',
+          method: 'test-box/v4',
           source_index: '../source-index.json',
           derived_from_sources: ['src-survey', 'src-extra'],
-          analysis_artifacts: [{ role: 'metrics', path: 'metrics.json' }],
+          artifacts: [{ role: 'metrics', path: 'metrics.json' }],
         }, null, 2),
       );
     };
@@ -304,42 +404,55 @@ test('ESM API and CLI subprocess produce 100% identical status, stdout, stderr, 
       'ledger', 'validate', '<DIR>/downstream/source-index.json', '--strict-files',
     ]);
 
-    // 12. Repaired lineage register / update preservation / strict-files tamper / nested surface --out parity
+    // 12. Generic audit_layer.artifacts[] register / meta-update preservation / strict-files tamper / nested surface --out parity
     for (const baseDir of [cliDir, esmDir]) {
       mkdirSync(join(baseDir, 'work'), { recursive: true });
       writeFileSync(join(baseDir, 'raw', 'dirty.csv'), 'id,v\n1,88\nid,v\n2,66\n', 'utf8');
       writeFileSync(join(baseDir, 'work', 'clean.csv'), 'id,v\n1,88\n2,66\n', 'utf8');
-      writeFileSync(join(baseDir, 'work', 'repair.py'), 'print("clean")\n', 'utf8');
-      writeFileSync(join(baseDir, 'work', 'repair-log.md'), '# Log\n- removed dup header\n', 'utf8');
+      writeFileSync(join(baseDir, 'work', 'notes.md'), '# Notes\n- checked row 2\n', 'utf8');
       writeFileSync(join(baseDir, 'norm.jsonl'), '{"record_id":"1","v":88}\n{"record_id":"2","v":66}\n', 'utf8');
     }
-    const repArts = JSON.stringify([
-      { role: 'repaired_working_file', path: 'work/clean.csv' },
-      { role: 'repair_script', path: 'work/repair.py' },
-      { role: 'repair_log', path: 'work/repair-log.md' },
-    ]);
-    await assertParity('repaired lineage register', [
-      'ledger', 'register', '<DIR>/source-index.json',
-      '--id', 'src-rep', '--path', 'dirty.csv', '--kind', 'corpus',
-      '--role', '清洗语料', '--provenance', 'source',
-      '--mode', 'normalized_corpus', '--audit-path', 'norm.jsonl',
-      '--audit-method', 'quali-ingest/1.0 | repaired_from: 去重表头',
-      '--analysis-artifacts', repArts, '--stamp', '--strict-files',
-    ]);
-    await assertParity('repaired lineage update notes preserves artifacts', [
-      'ledger', 'register', '<DIR>/source-index.json',
-      '--id', 'src-rep', '--path', 'dirty.csv', '--kind', 'corpus',
-      '--role', '清洗语料（更新备注）', '--provenance', 'source',
-      '--notes', '保留修复产物', '--stamp', '--strict-files',
-    ]);
+    await assertParity(
+      'generic attached artifacts register',
+      ['ledger', 'register', '<DIR>/source-index.json', '--json-stdin', '--stamp', '--strict-files'],
+      {
+        stdin: JSON.stringify({
+          source_id: 'src-art',
+          origin: { path: 'dirty.csv' },
+          provenance: 'source',
+          audit_layer: {
+            mode: 'normalized_corpus',
+            path: 'norm.jsonl',
+            method: 'custom-ingest/4.0',
+            artifacts: [
+              { path: 'work/clean.csv', role: 'working_copy' },
+              { path: 'work/notes.md', non_empty: true, role: 'check_log' },
+            ],
+          },
+          meta: { kind: 'corpus', role: '清洗语料' },
+        }),
+      },
+    );
+    await assertParity(
+      'meta update preserves audit_layer.artifacts',
+      ['ledger', 'register', '<DIR>/source-index.json', '--json-stdin', '--stamp', '--strict-files'],
+      {
+        stdin: JSON.stringify({
+          source_id: 'src-art',
+          origin: { path: 'dirty.csv' },
+          provenance: 'source',
+          meta: { kind: 'corpus', role: '清洗语料（更新备注）', notes: '保留关联产物' },
+        }),
+      },
+    );
     await assertParity(
       'surface --out nested missing parent dir',
       ['surface', 'deliverable.md', '--source-index', 'source-index.json', '--out', 'nested-out/a/b/surface.json'],
       { useCwd: true, esmFn: runSurface, esmArgv: ['deliverable.md', '--source-index', 'source-index.json', '--out', 'nested-out/a/b/surface.json'], ignoreSurfaceSha: true },
     );
-    writeFileSync(join(cliDir, 'work', 'repair-log.md'), '# Log\n- tampered\n', 'utf8');
-    writeFileSync(join(esmDir, 'work', 'repair-log.md'), '# Log\n- tampered\n', 'utf8');
-    await assertParity('repaired lineage tampered log validate --strict-files', [
+    writeFileSync(join(cliDir, 'work', 'notes.md'), '# Notes\n- tampered\n', 'utf8');
+    writeFileSync(join(esmDir, 'work', 'notes.md'), '# Notes\n- tampered\n', 'utf8');
+    await assertParity('attached artifact tampered validate --strict-files', [
       'ledger', 'validate', '<DIR>/source-index.json', '--strict-files',
     ]);
   } finally {

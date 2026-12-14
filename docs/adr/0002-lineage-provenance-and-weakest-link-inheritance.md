@@ -1,6 +1,6 @@
 ---
 status: accepted
-references: ./0001-unified-source-index-and-isolated-four-gate-audit.md
+references: ./0001-unified-source-index-and-isolated-four-gate-audit.md, ./0004-thin-core-source-index-v4-and-fact-audit-v2.md
 ---
 
 # 三值血统式来源等级与可继承分析结果的最差兜底传递
@@ -10,7 +10,7 @@ references: ./0001-unified-source-index-and-isolated-four-gate-audit.md
 - **`verified_derived`**：仅由定性或定量分析箱在确定性`门禁（Gate）`通过后签发、并显式挂链回可读上游原始 `source_id` 的`可继承的分析结果（verified_analysis）`；
 - **`unverified_summary`**：缺少原件支撑的压缩笔记或二次摘要，仅作检索线索，严禁充当结论证据或进入预扫合法数字池。
 
-跨阶段与跨项目传递`可继承的分析结果（verified_analysis）`时，底座强制执行**最差血统兜底与多跳盲区递归继承**：严禁未读或已排除来源混入上游血统链；只要任一上游混入 `unverified_summary`，派生结果一律不得签发 `verified_derived`（防止混源洗白）；同时沿多层上游台账自动递归合并全部`未读盲区（Blind Spot）`（含环检测），并让下游`预扫结果（Pre-scan Result）`直接从已验证的结构化分析指标池合法认领聚合统计量（如中位数、相关系数、主题占比），消除跨产线孤儿数字误报。写入侧统一强制三值新契约，仅在只读校验侧保留对历史四级台账的内存映射与弃用提示。
+跨阶段与跨项目传递`可继承的分析结果（verified_analysis）`时，底座强制执行**最差血统兜底与多跳盲区递归继承**：严禁未读或已排除来源混入上游血统链；只要任一上游混入 `unverified_summary`，派生结果一律不得签发 `verified_derived`（防止混源洗白）；同时沿多层上游台账自动递归合并全部`未读盲区（Blind Spot）`（含环检测），并让下游`预扫结果（Pre-scan Result）`直接从分析箱产物中显式物化的标量数值池合法认领聚合统计量（如中位数、相关系数、主题占比），消除跨产线孤儿数字误报。运行期与 JSON Schema 统一严格执行唯一规范版本与三值血统契约，不再保留历史四级台账运行时兼容垫片（偶发历史台账由 Agent 迁移升级，详见 `ADR-0004`）。
 
 ## Considered Options
 

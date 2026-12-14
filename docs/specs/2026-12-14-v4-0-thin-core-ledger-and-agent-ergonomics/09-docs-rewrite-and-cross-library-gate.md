@@ -1,0 +1,12 @@
+# 09: `planners-fact-check` Docs/Prompts Rewrite (`writing-for-agents`) & Cross-Library Integration Gate
+
+**What to build:** Rewrite `planners-fact-check`'s `SKILL.md` and progressive-disclosure references under `writing-for-agents` discipline to reflect the complete v4.0 Thin Core architecture, and execute the final cross-skill integration, shared-primitive parity, public hygiene, and library validation gate (explicitly refreshing the library test-count baseline after retiring legacy compatibility and `CJK_NUM` tests). Note that `planners-bypage` v2.0 owns retiring its standalone `prepare-audit-sources` script and adopting `ledger extract` / `fact-audit/2.0.0`, and `planners-proposal` v2.0 owns its script-free doc rewrite.
+
+**Blocked by:** #03: Relocated `audit_companion` Text-Layer Extraction (`ledger extract`); #05: `fact-audit/2.0.0` Separation (`findings[]` / `orphan_notes[]`), `audit init` Scaffolding & Fixed Derived Calculator; #07: `planners-quanti-box` Migration to `source-index/4.0.0` & Cross-Box E2E Alignment; #08: `planners-board` Intake Alignment for `fact-audit/2.0.0`
+
+**Status:** done
+
+- [x] `SKILL.md` stays within 40–60 lines using `writing-for-agents` positive wording, sharp branch triggers, and zero duplicated `--help` flag catalogs or pre-v4.0 sediment; references (`source-ledger`, `fact-audit`, `architecture`) clearly document `source-index/4.0.0`, `fact-audit/2.0.0`, `audit init`, `ledger extract` (explicitly stating its text-layer scope vs multimodal agent reading for scanned PDFs and image charts), `ledger remove` / declarative `replaces[]`, slim `ledger register`, and generic `Attached Artifact` integrity
+- [x] `planners-fact-check` full regression suite (`evals/run.mjs`, including hardening, ESM-vs-CLI parity, and seeded property Classes 1–5) passes green (plus new `Ticket 09 Doc Hygiene` regression check in `evals/hardening.test.mjs`)
+- [x] Shared-primitive sync check (`12 groups / 28 consumers`), cross-repo shared-primitive parity tests (`13/13`), and cross-box E2E tests (`5/5`, including `planners-board` `#08` intake) pass green together
+- [x] Library validation gate (`validate_library`, covering `public_hygiene`, `watermarks`, `adapters`, `shared_primitives`, and skill docs) passes with zero hard errors (`ok: true`, `0` errors), and `_maintenance/test-count-baseline.json` is explicitly refreshed via `--update-baseline --run` at wave-close (`planners-fact-check: 10/167/204`)

@@ -39,13 +39,14 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
       ['ledger', '--help'],
       ['ledger', 'init', '--help'],
       ['ledger', 'register', '--help'],
-      ['ledger', 'register-batch', '--help'],
+      ['ledger', 'remove', '--help'],
       ['ledger', 'blind-spot', '--help'],
+      ['ledger', 'extract', '--help'],
       ['ledger', 'import-analysis', '--help'],
-      ['ledger', 'stamp', '--help'],
       ['ledger', 'validate', '--help'],
       ['surface', '--help'],
       ['audit', '--help'],
+      ['audit', 'init', '--help'],
       ['gate', '--help'],
     ];
     const failedHelps = [];
@@ -74,7 +75,7 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
     const initRes = await runScript(FACT_CHECK, ['ledger', 'init', idxPath, '--source-root', 'raw']);
     const regRes = await runScript(FACT_CHECK, [
       'ledger', 'register', '--stamp', idxPath,
-      '--id', 'src-a', '--path', 'a.md', '--kind', 'document', '--role', '原始调研', '--provenance', 'source',
+      '--id', 'src-a', '--path', 'a.md', '--provenance', 'source',
     ]);
     const valBeforePos = await runScript(FACT_CHECK, ['ledger', 'validate', '--strict-files', idxPath]);
     if (
@@ -94,7 +95,7 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
     const unk3 = await runScript(FACT_CHECK, ['gate', '--strict-mode-typo', idxPath]);
     const unk4 = await runScript(FACT_CHECK, [
       'ledger', 'register', idxPath,
-      '--id', 'src-x', '--path', 'a.md', '--kind', 'document', '--role', '测试', '--provenance', 'source',
+      '--id', 'src-x', '--path', 'a.md', '--provenance', 'source',
       '--scope', '旧参数应拒收',
     ]);
     const unk5 = await runScript(FACT_CHECK, ['ledger', 'validate', '--strict-files=yes', idxPath]);
@@ -121,16 +122,13 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
 
     // 2a. Tighten source_id regex: reject ':', '/', '@', '..'
     const badColon = await runScript(FACT_CHECK, [
-      'ledger', 'register', idxPath, '--id', 'dataset:row1', '--path', 'report.md',
-      '--kind', 'document', '--role', '测试', '--provenance', 'source',
+      'ledger', 'register', idxPath, '--id', 'dataset:row1', '--path', 'report.md', '--provenance', 'source',
     ]);
     const badSlash = await runScript(FACT_CHECK, [
-      'ledger', 'register', idxPath, '--id', 'dir/file', '--path', 'report.md',
-      '--kind', 'document', '--role', '测试', '--provenance', 'source',
+      'ledger', 'register', idxPath, '--id', 'dir/file', '--path', 'report.md', '--provenance', 'source',
     ]);
     const badDots = await runScript(FACT_CHECK, [
-      'ledger', 'register', idxPath, '--id', 'bad..id', '--path', 'report.md',
-      '--kind', 'document', '--role', '测试', '--provenance', 'source',
+      'ledger', 'register', idxPath, '--id', 'bad..id', '--path', 'report.md', '--provenance', 'source',
     ]);
     if (badColon.code !== 0 && badSlash.code !== 0 && badDots.code !== 0) {
       ok('source_id 字符集收紧生效：拒绝冒号、斜杠与路径穿越 ..');
@@ -141,32 +139,27 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
     // 2b. partial / sampled MUST unconditionally require --read-scope, --gap-scope, --reason, and --impact (even WITHOUT --stamp)
     const beforePartialRaw = readFileSync(idxPath, 'utf8');
     const partialNoGapNoStamp = await runScript(FACT_CHECK, [
-      'ledger', 'register', idxPath, '--id', 'src-partial', '--path', 'report.md',
-      '--kind', 'document', '--role', '节选调研', '--provenance', 'source',
+      'ledger', 'register', idxPath, '--id', 'src-partial', '--path', 'report.md', '--provenance', 'source',
       '--coverage', 'partial', '--read-scope', '仅前 5 页',
       '--reason', '附录未提供', '--impact', '区域拆解不可核验',
     ]);
     const partialNoReasonNoStamp = await runScript(FACT_CHECK, [
-      'ledger', 'register', idxPath, '--id', 'src-partial', '--path', 'report.md',
-      '--kind', 'document', '--role', '节选调研', '--provenance', 'source',
+      'ledger', 'register', idxPath, '--id', 'src-partial', '--path', 'report.md', '--provenance', 'source',
       '--coverage', 'partial', '--read-scope', '仅前 5 页', '--gap-scope', '第 6-20 页附录',
       '--impact', '区域拆解不可核验',
     ]);
     const sampledNoImpactNoStamp = await runScript(FACT_CHECK, [
-      'ledger', 'register', idxPath, '--id', 'src-sampled', '--path', 'report.md',
-      '--kind', 'document', '--role', '抽样调研', '--provenance', 'source',
+      'ledger', 'register', idxPath, '--id', 'src-sampled', '--path', 'report.md', '--provenance', 'source',
       '--coverage', 'sampled', '--read-scope', '抽样 50 条', '--gap-scope', '其余 450 条未读',
       '--reason', '快速摸底抽样',
     ]);
     const sampledNoReadNoStamp = await runScript(FACT_CHECK, [
-      'ledger', 'register', idxPath, '--id', 'src-sampled', '--path', 'report.md',
-      '--kind', 'document', '--role', '抽样调研', '--provenance', 'source',
+      'ledger', 'register', idxPath, '--id', 'src-sampled', '--path', 'report.md', '--provenance', 'source',
       '--coverage', 'sampled', '--gap-scope', '其余 450 条未读',
       '--reason', '快速摸底抽样', '--impact', '长尾结论不可外推',
     ]);
     const partialNoGapWithStamp = await runScript(FACT_CHECK, [
-      'ledger', 'register', idxPath, '--id', 'src-partial', '--path', 'report.md',
-      '--kind', 'document', '--role', '节选调研', '--provenance', 'source',
+      'ledger', 'register', idxPath, '--id', 'src-partial', '--path', 'report.md', '--provenance', 'source',
       '--coverage', 'partial', '--read-scope', '仅前 5 页',
       '--reason', '附录未提供', '--impact', '区域拆解不可核验', '--stamp',
     ]);
@@ -186,8 +179,7 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
 
     // 2c. Explicit --read-scope + --gap-scope writes canonical coverage.read_scope and blind_spots[].gap_scope
     const partialWithGap = await runScript(FACT_CHECK, [
-      'ledger', 'register', idxPath, '--id', 'src-partial', '--path', 'report.md',
-      '--kind', 'document', '--role', '节选调研', '--provenance', 'source',
+      'ledger', 'register', idxPath, '--id', 'src-partial', '--path', 'report.md', '--provenance', 'source',
       '--coverage', 'partial', '--read-scope', '仅前 5 页', '--gap-scope', '第 6-20 页附录',
       '--reason', '附录未提供', '--impact', '区域拆解不可核验', '--stamp',
     ]);
@@ -210,16 +202,16 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
     // 2d. excluded AND unread BOTH skip disk read, SHA-256, and audit_layer binding, and require reason + impact
     const exclNoImpact = await runScript(FACT_CHECK, [
       'ledger', 'register', idxPath, '--id', 'src-excl-bad', '--path', 'nonexistent-10gb.bin',
-      '--kind', 'media', '--coverage', 'excluded', '--reason', '口径与本项目无关',
+      '--coverage', 'excluded', '--reason', '口径与本项目无关',
     ]);
     const exclOk = await runScript(FACT_CHECK, [
       'ledger', 'register', idxPath, '--id', 'src-excl', '--path', 'nonexistent-10gb.bin',
-      '--kind', 'media', '--coverage', 'excluded', '--reason', '口径与本项目无关',
+      '--coverage', 'excluded', '--reason', '口径与本项目无关',
       '--impact', '不包含海外市场样本', '--stamp',
     ]);
     const unreadOk = await runScript(FACT_CHECK, [
       'ledger', 'register', idxPath, '--id', 'src-unread', '--path', 'nonexistent-video.mp4',
-      '--kind', 'media', '--coverage', 'unread', '--reason', '暂未转写',
+      '--coverage', 'unread', '--reason', '暂未转写',
       '--impact', '缺失访谈语气细节', '--stamp',
     ]);
     const docAfterSkip = JSON.parse(readFileSync(idxPath, 'utf8'));
@@ -248,27 +240,39 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
       bad(`excluded/unread 行为异常：noImpact=${exclNoImpact.code} exclOk=${exclOk.code}(${exclOk.stderr}) unreadOk=${unreadOk.code} manualVal=${manualSkipVal.code}(${manualSkipVal.stdout})`);
     }
 
-    // 2e. Optional origin.url and acquisition metadata pass-through
-    const urlAcqRes = await runScript(FACT_CHECK, [
-      'ledger', 'register', idxPath, '--id', 'src-web-01', '--path', 'report.md',
-      '--kind', 'document', '--role', '官网年报', '--provenance', 'source',
-      '--url', 'https://example.org/reports/2026-annual.pdf',
-      '--acquisition', '{"accessed_at":"2026-12-07T08:00:00Z","published_at":"2026-03-15","publisher":"Example Corp","method":"direct-download","license":"CC-BY-4.0"}',
-      '--stamp',
-    ]);
+    // 2e. Passive consumer metadata (url, acquisition, role, kind) passes through open meta via --json-stdin
+    const urlAcqRes = await runScript(FACT_CHECK, ['ledger', 'register', idxPath, '--json-stdin', '--stamp'], {
+      input: JSON.stringify({
+        source_id: 'src-web-01',
+        origin: { path: 'report.md' },
+        provenance: 'source',
+        meta: {
+          kind: 'document',
+          role: '官网年报',
+          url: 'https://example.org/reports/2026-annual.pdf',
+          acquisition: {
+            accessed_at: '2026-12-07T08:00:00Z',
+            published_at: '2026-03-15',
+            publisher: 'Example Corp',
+            method: 'direct-download',
+            license: 'CC-BY-4.0',
+          },
+        },
+      }),
+    });
     const docAfterUrl = JSON.parse(readFileSync(idxPath, 'utf8'));
     const webEntry = docAfterUrl.sources.find((s) => s.source_id === 'src-web-01');
     const webVal = await runScript(FACT_CHECK, ['ledger', 'validate', '--strict-files', idxPath]);
     if (
       urlAcqRes.code === 0
-      && webEntry?.origin?.url === 'https://example.org/reports/2026-annual.pdf'
-      && webEntry?.acquisition?.publisher === 'Example Corp'
-      && webEntry?.acquisition?.accessed_at === '2026-12-07T08:00:00Z'
+      && webEntry?.meta?.url === 'https://example.org/reports/2026-annual.pdf'
+      && webEntry?.meta?.acquisition?.publisher === 'Example Corp'
+      && webEntry?.meta?.acquisition?.accessed_at === '2026-12-07T08:00:00Z'
       && webVal.code === 0
     ) {
-      ok('可选 origin.url 与 acquisition 采集元信息可完整透传并通过严格校验');
+      ok('可选 url 与 acquisition 等被动消费方元数据通过开放 meta 完整透传并通过严格校验');
     } else {
-      bad(`origin.url/acquisition 透传失败：reg=${urlAcqRes.code}(${urlAcqRes.stderr}) val=${webVal.code}(${webVal.stdout}) entry=${JSON.stringify(webEntry)}`);
+      bad(`meta 透传失败：reg=${urlAcqRes.code}(${urlAcqRes.stderr}) val=${webVal.code}(${webVal.stdout}) entry=${JSON.stringify(webEntry)}`);
     }
 
     // 2f. Header-only 8KB binary detection (NUL inside 8KB => binary; NUL beyond 16KB => not flagged by 8KB header probe)
@@ -333,37 +337,52 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
     await runScript(FACT_CHECK, ['ledger', 'init', upIdxPath, '--source-root', 'raw']);
     await runScript(FACT_CHECK, [
       'ledger', 'register', upIdxPath, '--id', 'src-sales', '--path', 'sales.csv',
-      '--kind', 'workbook', '--role', '原始销售表', '--provenance', 'source',
-      '--coverage', 'partial', '--read-scope', 'Q1-Q2 华东数据', '--gap-scope', 'Q3-Q4 与华南缺失',
+      '--provenance', 'source', '--coverage', 'partial',
+      '--read-scope', 'Q1-Q2 华东数据', '--gap-scope', 'Q3-Q4 与华南缺失',
       '--reason', '接口未导出', '--impact', '不可外推全年全国趋势',
     ]);
     await runScript(FACT_CHECK, [
       'ledger', 'register', upIdxPath, '--id', 'src-digest', '--path', 'digest.md',
-      '--kind', 'document', '--role', '无原件摘要', '--provenance', 'unverified_summary', '--stamp',
+      '--provenance', 'unverified_summary', '--stamp',
     ]);
 
     // 3a. In-ledger verified_analysis: claiming source, laundering mixed source+unverified_summary -> verified_derived, or pure unverified_summary -> verified_derived must ALL fail
-    const launderAsSource = await runScript(FACT_CHECK, [
-      'ledger', 'register', upIdxPath, '--id', 'va-launder-1', '--path', '../report.md',
-      '--kind', 'document', '--role', '试图冒充原始输入', '--provenance', 'source',
-      '--mode', 'verified_analysis', '--audit-method', 'planners-quanti-box/v3',
-      '--analysis-artifacts', '["analysis-results.json"]',
-      '--derived-from-sources', '["src-sales"]', '--stamp',
-    ]);
-    const launderSummary = await runScript(FACT_CHECK, [
-      'ledger', 'register', upIdxPath, '--id', 'va-launder-2', '--path', '../report.md',
-      '--kind', 'document', '--role', '试图洗白摘要', '--provenance', 'verified_derived',
-      '--mode', 'verified_analysis', '--audit-method', 'planners-quanti-box/v3',
-      '--analysis-artifacts', '["analysis-results.json"]',
-      '--derived-from-sources', '["src-digest"]', '--stamp',
-    ]);
-    const launderMixed = await runScript(FACT_CHECK, [
-      'ledger', 'register', upIdxPath, '--id', 'va-launder-3', '--path', '../report.md',
-      '--kind', 'document', '--role', '试图混源洗白', '--provenance', 'verified_derived',
-      '--mode', 'verified_analysis', '--audit-method', 'planners-quanti-box/v3',
-      '--analysis-artifacts', '["analysis-results.json"]',
-      '--derived-from-sources', '["src-sales","src-digest"]', '--stamp',
-    ]);
+    const regVaJson = (payload) => runScript(FACT_CHECK, ['ledger', 'register', upIdxPath, '--json-stdin', '--stamp'], {
+      input: JSON.stringify(payload),
+    });
+    const launderAsSource = await regVaJson({
+      source_id: 'va-launder-1',
+      origin: { path: '../report.md' },
+      provenance: 'source',
+      audit_layer: {
+        mode: 'verified_analysis',
+        method: 'planners-quanti-box/v4',
+        artifacts: [{ path: 'analysis-results.json' }],
+        derived_from_sources: ['src-sales'],
+      },
+    });
+    const launderSummary = await regVaJson({
+      source_id: 'va-launder-2',
+      origin: { path: '../report.md' },
+      provenance: 'verified_derived',
+      audit_layer: {
+        mode: 'verified_analysis',
+        method: 'planners-quanti-box/v4',
+        artifacts: [{ path: 'analysis-results.json' }],
+        derived_from_sources: ['src-digest'],
+      },
+    });
+    const launderMixed = await regVaJson({
+      source_id: 'va-launder-3',
+      origin: { path: '../report.md' },
+      provenance: 'verified_derived',
+      audit_layer: {
+        mode: 'verified_analysis',
+        method: 'planners-quanti-box/v4',
+        artifacts: [{ path: 'analysis-results.json' }],
+        derived_from_sources: ['src-sales', 'src-digest'],
+      },
+    });
     if (
       launderAsSource.code !== 0
       && launderAsSource.stderr.includes('verified_analysis_provenance_laundered')
@@ -378,20 +397,32 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
     }
 
     // 3b. Valid in-ledger verified_analysis keeping verified_derived ceiling + pure-summary verified_analysis staying unverified_summary
-    const validVa = await runScript(FACT_CHECK, [
-      'ledger', 'register', upIdxPath, '--id', 'va-quanti', '--path', '../report.md',
-      '--kind', 'document', '--role', '已验证定量分析', '--provenance', 'verified_derived',
-      '--mode', 'verified_analysis', '--audit-method', 'planners-quanti-box/v3',
-      '--analysis-artifacts', '["analysis-results.json","metrics-ledger.json","evidence-index.json"]',
-      '--derived-from-sources', '["src-sales"]', '--stamp',
-    ]);
-    const summaryVa = await runScript(FACT_CHECK, [
-      'ledger', 'register', upIdxPath, '--id', 'va-sum-only', '--path', '../report.md',
-      '--kind', 'document', '--role', '仅基于摘要的线索整理', '--provenance', 'unverified_summary',
-      '--mode', 'verified_analysis', '--audit-method', 'planners-quanti-box/v3',
-      '--analysis-artifacts', '["analysis-results.json"]',
-      '--derived-from-sources', '["src-digest"]', '--stamp',
-    ]);
+    const validVa = await regVaJson({
+      source_id: 'va-quanti',
+      origin: { path: '../report.md' },
+      provenance: 'verified_derived',
+      audit_layer: {
+        mode: 'verified_analysis',
+        method: 'planners-quanti-box/v4',
+        artifacts: [
+          { path: 'analysis-results.json' },
+          { path: 'metrics-ledger.json' },
+          { path: 'evidence-index.json' },
+        ],
+        derived_from_sources: ['src-sales'],
+      },
+    });
+    const summaryVa = await regVaJson({
+      source_id: 'va-sum-only',
+      origin: { path: '../report.md' },
+      provenance: 'unverified_summary',
+      audit_layer: {
+        mode: 'verified_analysis',
+        method: 'planners-quanti-box/v4',
+        artifacts: [{ path: 'analysis-results.json' }],
+        derived_from_sources: ['src-digest'],
+      },
+    });
     if (validVa.code === 0 && summaryVa.code === 0) {
       ok('verified_analysis 遵守上游 provenance 上限时可合法登记与盖章');
     } else {
@@ -402,14 +433,14 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
     const manifestPath = join(quantiRun, 'verified-analysis.json');
     writeFileSync(manifestPath, JSON.stringify({
       contract_version: 'verified-analysis/1.0.0',
-      source_id: 'quanti-sales-v3',
+      source_id: 'quanti-sales-v4',
       report_path: 'report.md',
       kind: 'document',
       role: 'Q1-Q2 销售定量分析报告',
-      method: 'planners-quanti-box/v3',
+      method: 'planners-quanti-box/v4',
       source_index: 'source-index.json',
       derived_from_sources: ['src-sales'],
-      analysis_artifacts: [
+      artifacts: [
         { role: 'analysis_results', path: 'analysis-results.json' },
         { role: 'metrics_ledger', path: 'metrics-ledger.json' },
         { role: 'evidence_index', path: 'evidence-index.json' },
@@ -426,17 +457,18 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
       'ledger', 'import-analysis', propIdxPath, '--from-analysis', quantiRun, '--stamp',
     ]);
     const propDoc = JSON.parse(readFileSync(propIdxPath, 'utf8'));
-    const impEntry = propDoc.sources.find((s) => s.source_id === 'quanti-sales-v3');
+    const impEntry = propDoc.sources.find((s) => s.source_id === 'quanti-sales-v4');
     const propVal = await runScript(FACT_CHECK, ['ledger', 'validate', '--strict-files', propIdxPath]);
     if (
       impLaunder.code !== 0
       && impOk.code === 0
       && impEntry?.provenance === 'verified_derived'
       && impEntry?.audit_layer?.mode === 'verified_analysis'
+      && impEntry?.meta?.role === 'Q1-Q2 销售定量分析报告'
       && propDoc.blind_spots.some((b) => b.gap_scope === 'Q3-Q4 与华南缺失')
       && propVal.code === 0
     ) {
-      ok('ledger import-analysis 自动继承上游血统上限（verified_derived）、全部 blind_spots 并固定产物哈希');
+      ok('ledger import-analysis 自动继承上游血统上限（verified_derived）、全部 blind_spots 并固定关联产物哈希');
     } else {
       bad(`import-analysis 异常：launder=${impLaunder.code} ok=${impOk.code}(${impOk.stderr}${impOk.stdout}) val=${propVal.code}(${propVal.stdout}) doc=${JSON.stringify(propDoc)}`);
     }
@@ -451,17 +483,30 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
       bad(`丢弃 verified_analysis 上游盲区未拦：code=${droppedBsVal.code} stdout=${droppedBsVal.stdout}`);
     }
 
-    // Tampered analysis_artifacts hash MUST fail validation
+    // Tampered audit_layer.artifacts hash MUST fail validation -> artifact_hash_mismatch
     const tamperedArtDoc = JSON.parse(JSON.stringify(propDoc));
     tamperedArtDoc.index_sha256 = null;
-    tamperedArtDoc.sources[0].audit_layer.analysis_artifacts[0].sha256 = 'f'.repeat(64);
+    tamperedArtDoc.sources[0].audit_layer.artifacts[0].sha256 = 'f'.repeat(64);
     const tamperedArtPath = join(proposalDir, 'tampered-art.json');
     writeFileSync(tamperedArtPath, JSON.stringify(tamperedArtDoc, null, 2));
     const tamperedVal = await runScript(FACT_CHECK, ['ledger', 'validate', tamperedArtPath]);
-    if (tamperedVal.code !== 0 && tamperedVal.out?.errors?.some((e) => e.code === 'verified_analysis_artifact_hash_mismatch')) {
-      ok('篡改 verified_analysis 产物哈希时被硬拦 → verified_analysis_artifact_hash_mismatch');
+    if (tamperedVal.code !== 0 && tamperedVal.out?.errors?.some((e) => e.code === 'artifact_hash_mismatch')) {
+      ok('篡改 verified_analysis 关联产物哈希时被硬拦 → artifact_hash_mismatch');
     } else {
       bad(`篡改 verified_analysis 产物哈希未拦：code=${tamperedVal.code} stdout=${tamperedVal.stdout}`);
+    }
+
+    // Cross-project artifact escaping both proposalDir and dirname(upstream_source_index) MUST fail -> artifact_path_invalid
+    const escapedArtDoc = JSON.parse(JSON.stringify(propDoc));
+    escapedArtDoc.index_sha256 = null;
+    escapedArtDoc.sources[0].audit_layer.artifacts[0].path = '../../escape-secret.json';
+    const escapedArtPath = join(proposalDir, 'escaped-art.json');
+    writeFileSync(escapedArtPath, JSON.stringify(escapedArtDoc, null, 2));
+    const escapedVal = await runScript(FACT_CHECK, ['ledger', 'validate', escapedArtPath]);
+    if (escapedVal.code !== 0 && escapedVal.out?.errors?.some((e) => e.code === 'artifact_path_invalid')) {
+      ok('跨项目 verified_analysis 关联产物越出项目根与 dirname(upstream_source_index) 时被拦截 → artifact_path_invalid');
+    } else {
+      bad(`跨项目产物越界未拦：code=${escapedVal.code} stdout=${escapedVal.stdout}`);
     }
 
     // Unknown upstream source, self-cycle, and missing analysis artifact MUST fail validation
@@ -482,7 +527,7 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
 
     const badVaMissingArt = JSON.parse(JSON.stringify(upDocClone));
     badVaMissingArt.index_sha256 = null;
-    badVaMissingArt.sources.find((s) => s.source_id === 'va-quanti').audit_layer.analysis_artifacts = ['does-not-exist.json'];
+    badVaMissingArt.sources.find((s) => s.source_id === 'va-quanti').audit_layer.artifacts = [{ path: 'does-not-exist.json', sha256: 'a'.repeat(64) }];
     const badVaMissingArtPath = join(quantiRun, 'bad-va-missing-art.json');
     writeFileSync(badVaMissingArtPath, JSON.stringify(badVaMissingArt, null, 2));
     const rVaMissingArt = await runScript(FACT_CHECK, ['ledger', 'validate', badVaMissingArtPath]);
@@ -490,9 +535,9 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
     if (
       rVaUnknown.code !== 0 && rVaUnknown.out?.errors?.some((e) => e.code === 'verified_analysis_unknown_source')
       && rVaCycle.code !== 0 && rVaCycle.out?.errors?.some((e) => e.code === 'verified_analysis_cycle')
-      && rVaMissingArt.code !== 0 && rVaMissingArt.out?.errors?.some((e) => e.code === 'verified_analysis_artifact_missing')
+      && rVaMissingArt.code !== 0 && rVaMissingArt.out?.errors?.some((e) => e.code === 'artifact_missing')
     ) {
-      ok('verified_analysis 拦截未知上游来源、自环引用与缺失分析产物文件');
+      ok('verified_analysis 拦截未知上游来源、自环引用与缺失关联产物文件');
     } else {
       bad(`verified_analysis 边界检查异常：unk=${JSON.stringify(rVaUnknown.out?.errors)} cyc=${JSON.stringify(rVaCycle.out?.errors)} miss=${JSON.stringify(rVaMissingArt.out?.errors)}`);
     }
@@ -510,11 +555,17 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
     ].join('\n'), 'utf8');
     const surfRes = await runScript(FACT_CHECK, ['surface', deckMd, '--source-index', propIdxPath]);
     const orphans = (surfRes.out?.unmatched_in_sources || []).map((u) => u.surface);
-    const expectedMatched = ['65', '0.65', '15.9', '15.93', '0.16', '12', '1.2', '12,000', '1.23', '2.5', '四成', '40', '2', '5', '36'];
+    const expectedMatched = ['65', '0.65', '15.9', '15.93', '0.16', '12', '1.2', '12,000', '1.23', '2.5', '40', '2', '5', '36'];
     const falseOrphans = expectedMatched.filter((x) => orphans.includes(x));
     const expectedOrphans = ['78', '15.8', '1.5', '777888', '1234567890'];
     const missedOrphans = expectedOrphans.filter((x) => !orphans.includes(x));
-    if (surfRes.code === 0 && falseOrphans.length === 0 && missedOrphans.length === 0) {
+    if (
+      surfRes.code === 0
+      && surfRes.out?.contract_version === 'fact-surface/2.0.0'
+      && !orphans.includes('四成')
+      && falseOrphans.length === 0
+      && missedOrphans.length === 0
+    ) {
       ok('surface 对 verified_analysis 自动构池并支持小数/百分/万亿/1-2位舍入等价，同时精准捕获漂移值与技术ID');
     } else {
       bad(`verified_analysis 预扫异常：code=${surfRes.code} falseOrphans=${JSON.stringify(falseOrphans)} missedOrphans=${JSON.stringify(missedOrphans)} allOrphans=${JSON.stringify(orphans)} stderr=${surfRes.stderr}`);
@@ -571,22 +622,27 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
     const idxPath = join(work, 'source-index.json');
     await runScript(FACT_CHECK, ['ledger', 'init', idxPath, '--source-root', 'raw']);
     await runScript(FACT_CHECK, [
-      'ledger', 'register', idxPath, '--id', 'src-primary', '--path', 'primary.md',
-      '--kind', 'document', '--role', '原始材料', '--provenance', 'source',
+      'ledger', 'register', idxPath, '--id', 'src-primary', '--path', 'primary.md', '--provenance', 'source',
     ]);
     await runScript(FACT_CHECK, [
-      'ledger', 'register', idxPath, '--id', 'src-summary', '--path', 'summary.md',
-      '--kind', 'document', '--role', '无原件摘要线索', '--provenance', 'unverified_summary',
+      'ledger', 'register', idxPath, '--id', 'src-summary', '--path', 'summary.md', '--provenance', 'unverified_summary',
     ]);
-    await runScript(FACT_CHECK, [
-      'ledger', 'register', idxPath, '--id', 'src-corpus', '--path', 'corpus.csv',
-      '--kind', 'corpus', '--role', '规范化语料', '--provenance', 'source',
-      '--mode', 'normalized_corpus', '--audit-path', 'norm/corpus.jsonl',
-      '--audit-method', 'jsonl-normalize', '--stamp',
-    ]);
+    await runScript(FACT_CHECK, ['ledger', 'register', idxPath, '--json-stdin', '--stamp'], {
+      input: JSON.stringify({
+        source_id: 'src-corpus',
+        origin: { path: 'corpus.csv' },
+        provenance: 'source',
+        audit_layer: {
+          mode: 'normalized_corpus',
+          path: 'norm/corpus.jsonl',
+          method: 'jsonl-normalize',
+        },
+        meta: { kind: 'corpus', role: '规范化语料' },
+      }),
+    });
     const idxDoc = JSON.parse(readFileSync(idxPath, 'utf8'));
 
-    // 4a. Markdown noise suppression + summary exclusion + JSONL technical-field filtering + CJK orphans
+    // 4a. Markdown noise suppression + summary exclusion + JSONL technical-field filtering + alphanumeric/idiom immunity
     const mdPath = join(work, 'report.md');
     writeFileSync(mdPath, [
       '# 1. 概述',
@@ -601,117 +657,135 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
       '',
       '实测续航 48 小时，满意度 92 分，营收 3600 元。',
       '行内代码 `code_1111` 与 ``multi_2222`` 以及图片 ![图](assets/fig-03.png) 与链接 [报告](https://example.com/v2/report-99.pdf) 及 [词条](https://en.wikipedia.org/wiki/Sample_(2019)) 不应触发孤儿。',
+      '业务标识 B2B、5G、Q3、P07、H1、v2、SKU01、GPT-4、COVID-19、ISO-9001 与中文习惯用语（一成不变、千万不要、几万、八成）均不应误报为孤儿数字。',
       '',
       '```js',
       'const fakeInFence = 3333;',
+      '```',
+      '',
+      '```mermaid',
+      'flowchart TD',
+      '  N1["步骤 5555"] --> N2["结果 6666"]',
       '```',
       '',
       '~~~python',
       'fake_tilde = 4444',
       '~~~',
       '',
-      '摘要泄漏 9999 亿；技术字段泄漏 887766、55443322、1700001234；无来源中文数：八成、百分之八十、三倍。',
+      '摘要泄漏 9999 亿；技术字段泄漏 887766、55443322、1700001234。',
       '',
     ].join('\n'), 'utf8');
 
     const surfPath = join(work, 'surface.json');
+    const standaloneRes = await runScript(FACT_CHECK, ['surface', mdPath]);
     const surfRes = await runScript(FACT_CHECK, ['surface', mdPath, '--source-index', idxPath, '--out', surfPath]);
     const surfDoc = surfRes.out;
-    const allCands = (surfDoc?.candidates || []).map((c) => c.surface);
+    const allNumbers = (standaloneRes.out?.numbers || []).map((c) => c.surface);
     const orphanSurfaces = (surfDoc?.unmatched_in_sources || []).map((u) => u.surface);
 
-    const forbiddenNoise = ['1', '2.3', '3', '4', '1111', '2222', '03', '2', '99', '2019', '3333', '4444'];
-    const leakedNoise = forbiddenNoise.filter((n) => allCands.includes(n));
+    const forbiddenNoise = [
+      '1', '2.3', '3', '4', '1111', '2222', '03', '2', '99', '2019', '3333', '4444', '5555', '6666',
+      '5', '07', '01', '19', '9001', '八成', '一成', '千万', '几万',
+    ];
+    const leakedNoise = forbiddenNoise.filter((n) => allNumbers.includes(n));
     const mustKeepMatched = ['500', '2024', '1020', '48', '92', '3600'];
     const falseOrphans = mustKeepMatched.filter((n) => orphanSurfaces.includes(n));
-    const mustCatchOrphans = ['9999', '887766', '55443322', '1700001234', '八成', '百分之八十', '三倍'];
+    const mustCatchOrphans = ['9999', '887766', '55443322', '1700001234'];
     const missedOrphans = mustCatchOrphans.filter((n) => !orphanSurfaces.includes(n));
     const summarySkipped = (surfDoc?.source_index?.skipped_sources || []).some(
       (s) => s.source_id === 'src-summary' && s.reason === 'unverified_summary_provenance',
     );
     if (
       surfRes.code === 0
+      && surfDoc?.contract_version === 'fact-surface/2.0.0'
+      && surfDoc?.candidates === undefined
       && leakedNoise.length === 0
       && falseOrphans.length === 0
       && missedOrphans.length === 0
       && summarySkipped
     ) {
-      ok('surface 完整屏蔽 Markdown 多行代码块/行内代码/标题序号/链接路径与 JSONL 技术字段，排除 summary 并纳入中文成数孤儿');
+      ok('surface 完整屏蔽 Markdown 多行代码块/行内代码/标题序号/链接路径、字母数字标识、中文习惯用语与 JSONL 技术字段，排除 summary 并捕获孤儿数字');
     } else {
       bad(`surface 过滤/孤儿异常：leakedNoise=${JSON.stringify(leakedNoise)} falseOrphans=${JSON.stringify(falseOrphans)} missedOrphans=${JSON.stringify(missedOrphans)} summarySkipped=${summarySkipped}`);
     }
 
-    // 4b. CJK orphan mandatory reconciliation in gate (omitting 八成 MUST block; reconciling by line+CJK passes)
-    const cjkArtifact = join(work, 'cjk-only.md');
-    writeFileSync(cjkArtifact, '2024 年销量 1020 台。\n据内部推算，八成用户关注价格。\n', 'utf8');
-    const cjkSurfPath = join(work, 'cjk-surface.json');
-    const cjkSurfRes = await runScript(FACT_CHECK, ['surface', cjkArtifact, '--source-index', idxPath, '--out', cjkSurfPath]);
-    const cjkSurf = cjkSurfRes.out;
+    // 4b. Alphanumeric/idiom tokens do NOT trigger orphan blockers, while real Arabic orphan MUST be reconciled in gate
+    const orphanArtifact = join(work, 'orphan-only.md');
+    writeFileSync(orphanArtifact, '2024 年 B2B 5G 销量 1020 台，策略并非一成不变。\n据内部推算，85% 用户关注价格。\n', 'utf8');
+    const orphanSurfPath = join(work, 'orphan-surface.json');
+    const orphanSurfRes = await runScript(FACT_CHECK, ['surface', orphanArtifact, '--source-index', idxPath, '--out', orphanSurfPath]);
+    const orphanSurf = orphanSurfRes.out;
+    const u85 = orphanSurf.unmatched_in_sources.find((u) => u.surface === '85');
 
-    const cjkMissingAudit = join(work, 'cjk-audit-missing.json');
-    writeFileSync(cjkMissingAudit, JSON.stringify({
-      contract_version: 'fact-audit/1.1.0',
-      artifact: { path: 'cjk-only.md', sha256: sha(readFileSync(cjkArtifact)) },
-      source_index: { path: 'source-index.json', index_sha256: idxDoc.index_sha256, read_at: '2026-12-07' },
-      surface: { path: 'cjk-surface.json', sha256: cjkSurf.surface_sha256, unmatched_count: cjkSurf.unmatched_in_sources.length },
+    const orphanMissingAudit = join(work, 'orphan-audit-missing.json');
+    writeFileSync(orphanMissingAudit, JSON.stringify({
+      contract_version: 'fact-audit/2.0.0',
+      artifact: { path: 'orphan-only.md', sha256: sha(readFileSync(orphanArtifact)) },
+      source_index: { path: 'source-index.json', index_sha256: idxDoc.index_sha256, read_at: '2026-12-14' },
+      surface: { path: 'orphan-surface.json', sha256: orphanSurf.surface_sha256, unmatched_count: orphanSurf.unmatched_in_sources.length },
       checker: 'evals/v3-unified-cli.mjs',
-      checked_at: '2026-12-07',
-      blind_spots: [],
-      suspects: [],
+      checked_at: '2026-12-14',
+      findings: [],
+      orphan_notes: [],
     }, null, 2));
-    const cjkGateFail = await runScript(FACT_CHECK, ['gate', cjkMissingAudit]);
+    const orphanGateFail = await runScript(FACT_CHECK, ['gate', orphanMissingAudit]);
 
-    const cjkReconciledAudit = join(work, 'cjk-audit-ok.json');
-    writeFileSync(cjkReconciledAudit, JSON.stringify({
-      contract_version: 'fact-audit/1.1.0',
-      artifact: { path: 'cjk-only.md', sha256: sha(readFileSync(cjkArtifact)) },
-      source_index: { path: 'source-index.json', index_sha256: idxDoc.index_sha256, read_at: '2026-12-07' },
-      surface: { path: 'cjk-surface.json', sha256: cjkSurf.surface_sha256, unmatched_count: cjkSurf.unmatched_in_sources.length },
+    const orphanReconciledAudit = join(work, 'orphan-audit-ok.json');
+    writeFileSync(orphanReconciledAudit, JSON.stringify({
+      contract_version: 'fact-audit/2.0.0',
+      artifact: { path: 'orphan-only.md', sha256: sha(readFileSync(orphanArtifact)) },
+      source_index: { path: 'source-index.json', index_sha256: idxDoc.index_sha256, read_at: '2026-12-14' },
+      surface: { path: 'orphan-surface.json', sha256: orphanSurf.surface_sha256, unmatched_count: orphanSurf.unmatched_in_sources.length },
       checker: 'evals/v3-unified-cli.mjs',
-      checked_at: '2026-12-07',
-      blind_spots: [],
-      suspects: [{
-        id: 's-cjk-1',
-        surface: '八成用户关注价格',
+      checked_at: '2026-12-14',
+      findings: [{
+        id: 'f1',
+        surface_id: u85.id,
+        surface: '85%',
         location: { line: 2 },
         kind: 'unsourced',
-        class: 'planned',
         verdict: 'accepted_with_caveat',
         decided_by: 'human',
         note: '人工确认作为内部经验估计保留并标注边界',
       }],
+      orphan_notes: [],
     }, null, 2));
-    const cjkGateOk = await runScript(FACT_CHECK, ['gate', cjkReconciledAudit]);
+    const orphanGateOk = await runScript(FACT_CHECK, ['gate', orphanReconciledAudit]);
     if (
-      cjkGateFail.code !== 0
-      && cjkGateFail.out?.errors?.some((e) => e.code === 'unmatched_number_unaccounted')
-      && cjkGateOk.code === 0
+      orphanSurf.unmatched_in_sources.length === 1
+      && u85?.id === 'u1'
+      && u85?.unit === 'pct'
+      && orphanGateFail.code !== 0
+      && orphanGateFail.out?.errors?.some((e) => e.code === 'unmatched_number_unaccounted')
+      && orphanGateOk.code === 0
     ) {
-      ok('中文成数（八成）未交待时 gate 强制拦下，按行与字面交待后放行');
+      ok('B2B/5G/成语不产生假孤儿，真实阿拉伯孤儿数字（85%）未交待时 gate 强制拦下、按显式 surface_id 交待后放行');
     } else {
-      bad(`中文成数 gate 异常：failCode=${cjkGateFail.code}(${JSON.stringify(cjkGateFail.out?.errors)}) okCode=${cjkGateOk.code}(${JSON.stringify(cjkGateOk.out?.errors)})`);
+      bad(`孤儿 gate 异常：unmatched=${JSON.stringify(orphanSurf.unmatched_in_sources)} failCode=${orphanGateFail.code}(${JSON.stringify(orphanGateFail.out?.errors)}) okCode=${orphanGateOk.code}(${JSON.stringify(orphanGateOk.out?.errors)})`);
     }
 
-    // 4c. Hard retirement of fact-audit/1.0.0 in audit and gate
-    const v10AuditPath = join(work, 'legacy-v10.json');
-    writeFileSync(v10AuditPath, JSON.stringify({
-      contract_version: 'fact-audit/1.0.0',
-      artifact: { path: 'cjk-only.md', sha256: sha(readFileSync(cjkArtifact)) },
-      source_index: { path: 'source-index.json', index_sha256: idxDoc.index_sha256, read_at: '2026-12-07' },
-      checker: 'legacy',
-      checked_at: '2026-12-07',
-      blind_spots: [],
-      suspects: [],
-    }, null, 2));
-    const v10AuditRes = await runScript(FACT_CHECK, ['audit', v10AuditPath]);
-    const v10GateRes = await runScript(FACT_CHECK, ['gate', v10AuditPath]);
-    if (
-      v10AuditRes.code !== 0 && v10AuditRes.out?.errors?.some((e) => e.code === 'retired_fact_audit_contract')
-      && v10GateRes.code !== 0 && v10GateRes.out?.errors?.some((e) => e.code === 'retired_fact_audit_contract')
-    ) {
-      ok('fact-audit/1.0.0 彻底退役：audit 与 gate 均硬拒并返回 retired_fact_audit_contract');
-    } else {
-      bad(`fact-audit/1.0.0 未彻底拒收：audit=${v10AuditRes.code}(${JSON.stringify(v10AuditRes.out?.errors)}) gate=${v10GateRes.code}`);
+    // 4c. Hard retirement of fact-audit/1.0.0 & 1.1.0 in audit and gate
+    for (const oldVer of ['fact-audit/1.0.0', 'fact-audit/1.1.0']) {
+      const legacyPath = join(work, `legacy-${oldVer.replace(/\W+/g, '-')}.json`);
+      writeFileSync(legacyPath, JSON.stringify({
+        contract_version: oldVer,
+        artifact: { path: 'orphan-only.md', sha256: sha(readFileSync(orphanArtifact)) },
+        source_index: { path: 'source-index.json', index_sha256: idxDoc.index_sha256, read_at: '2026-12-14' },
+        checker: 'legacy',
+        checked_at: '2026-12-14',
+        blind_spots: [],
+        suspects: [],
+      }, null, 2));
+      const legAuditRes = await runScript(FACT_CHECK, ['audit', legacyPath]);
+      const legGateRes = await runScript(FACT_CHECK, ['gate', legacyPath]);
+      if (
+        legAuditRes.code !== 0 && legAuditRes.out?.errors?.some((e) => e.code === 'retired_fact_audit_contract')
+        && legGateRes.code !== 0 && legGateRes.out?.errors?.some((e) => e.code === 'retired_fact_audit_contract')
+      ) {
+        ok(`${oldVer} 彻底退役：audit 与 gate 均硬拒并返回 retired_fact_audit_contract`);
+      } else {
+        bad(`${oldVer} 未彻底拒收：audit=${legAuditRes.code}(${JSON.stringify(legAuditRes.out?.errors)}) gate=${legGateRes.code}`);
+      }
     }
 
     // 4d. audit & gate MUST call validateSourceIndexDoc() and reject empty sources, missing provenance, missing blind_spots, bad index_sha256
@@ -725,14 +799,14 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
       writeFileSync(badIdxPath, JSON.stringify(badSrcDoc, null, 2));
       const badAuditPath = join(work, `${name}-audit.json`);
       writeFileSync(badAuditPath, JSON.stringify({
-        contract_version: 'fact-audit/1.1.0',
+        contract_version: 'fact-audit/2.0.0',
         artifact: { path: 'clean.md', sha256: sha(readFileSync(cleanArtifact)) },
-        source_index: { path: `${name}-idx.json`, index_sha256: auditIdxSha ?? badSrcDoc.index_sha256 ?? 'a'.repeat(64), read_at: '2026-12-07' },
+        source_index: { path: `${name}-idx.json`, index_sha256: auditIdxSha ?? badSrcDoc.index_sha256 ?? 'a'.repeat(64), read_at: '2026-12-14' },
         surface: { path: 'clean-surface.json', sha256: cleanSurf.surface_sha256, unmatched_count: 0 },
         checker: 'evals',
-        checked_at: '2026-12-07',
-        blind_spots: [],
-        suspects: [],
+        checked_at: '2026-12-14',
+        findings: [],
+        orphan_notes: [],
       }, null, 2));
       return {
         audit: await runScript(FACT_CHECK, ['audit', badAuditPath]),
@@ -740,7 +814,7 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
       };
     };
 
-    const emptyIdx = { contract_version: 'source-index/3.0.0', source_root: 'raw', index_sha256: null, sources: [], blind_spots: [] };
+    const emptyIdx = { contract_version: 'source-index/4.0.0', source_root: 'raw', index_sha256: null, sources: [], blind_spots: [] };
     const { computeIndexSha256 } = await import('../scripts/lib/json-hash.mjs');
     emptyIdx.index_sha256 = computeIndexSha256(emptyIdx);
     const rEmpty = await makeBadIdxGate('empty-sources', emptyIdx, emptyIdx.index_sha256);
@@ -751,7 +825,7 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
     const rNoProv = await makeBadIdxGate('missing-prov', noProvIdx, noProvIdx.index_sha256);
 
     const noBsIdx = JSON.parse(JSON.stringify(idxDoc));
-    noBsIdx.sources[0].coverage = { status: 'partial', read_scope: '前3页', reason: '节选', impact_if_incomplete: '缺后半段', counts: null };
+    noBsIdx.sources[0].coverage = { status: 'partial', read_scope: '前3页', reason: '节选', impact_if_incomplete: '缺后半段' };
     noBsIdx.blind_spots = [];
     noBsIdx.index_sha256 = computeIndexSha256(noBsIdx);
     const rNoBs = await makeBadIdxGate('missing-bs', noBsIdx, noBsIdx.index_sha256);
@@ -786,14 +860,14 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
     const pureSurf = (await runScript(FACT_CHECK, ['surface', pureFile, '--source-index', idxPath, '--out', pureSurfPath])).out;
     const pureAuditPath = join(work, 'pure-hash-audit.json');
     writeFileSync(pureAuditPath, JSON.stringify({
-      contract_version: 'fact-audit/1.1.0',
+      contract_version: 'fact-audit/2.0.0',
       artifact: { path: 'pure-hash.md', sha256: sha(Buffer.from(pureText, 'utf8')) },
-      source_index: { path: 'source-index.json', index_sha256: idxDoc.index_sha256, read_at: '2026-12-07' },
+      source_index: { path: 'source-index.json', index_sha256: idxDoc.index_sha256, read_at: '2026-12-14' },
       surface: { path: 'pure-hash-surface.json', sha256: pureSurf.surface_sha256, unmatched_count: 0 },
       checker: 'evals',
-      checked_at: '2026-12-07',
-      blind_spots: [],
-      suspects: [],
+      checked_at: '2026-12-14',
+      findings: [],
+      orphan_notes: [],
     }, null, 2));
     const gatePureOk = await runScript(FACT_CHECK, ['gate', pureAuditPath]);
     writeFileSync(pureFile, anchoredText, 'utf8');
@@ -817,8 +891,7 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
       const staleIdxPath = join(staleWork, 'source-index.json');
       await runScript(FACT_CHECK, ['ledger', 'init', staleIdxPath, '--source-root', 'raw']);
       await runScript(FACT_CHECK, [
-        'ledger', 'register', staleIdxPath, '--id', 'src-sec', '--path', 'sec.md',
-        '--kind', 'document', '--role', '行业报告', '--provenance', 'source', '--stamp',
+        'ledger', 'register', staleIdxPath, '--id', 'src-sec', '--path', 'sec.md', '--provenance', 'source', '--stamp',
       ]);
       const staleArt = join(staleWork, 'claim.md');
       writeFileSync(staleArt, '该品类用户规模达 4321 万人。\n', 'utf8');
@@ -827,20 +900,19 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
 
       // Now downgrade src-sec to unverified_summary and restamp source-index.json WITHOUT re-running surface
       await runScript(FACT_CHECK, [
-        'ledger', 'register', staleIdxPath, '--id', 'src-sec', '--path', 'sec.md',
-        '--kind', 'document', '--role', '无原件摘要线索', '--provenance', 'unverified_summary', '--stamp',
+        'ledger', 'register', staleIdxPath, '--id', 'src-sec', '--path', 'sec.md', '--provenance', 'unverified_summary', '--stamp',
       ]);
       const newIdxDoc = JSON.parse(readFileSync(staleIdxPath, 'utf8'));
       const staleAuditPath = join(staleWork, 'fact-audit.json');
       writeFileSync(staleAuditPath, JSON.stringify({
-        contract_version: 'fact-audit/1.1.0',
+        contract_version: 'fact-audit/2.0.0',
         artifact: { path: 'claim.md', sha256: sha(readFileSync(staleArt)) },
-        source_index: { path: 'source-index.json', index_sha256: newIdxDoc.index_sha256, read_at: '2026-12-07' },
+        source_index: { path: 'source-index.json', index_sha256: newIdxDoc.index_sha256, read_at: '2026-12-14' },
         surface: { path: 'surface.json', sha256: surfV1.out.surface_sha256, unmatched_count: 0 },
         checker: 'evals',
-        checked_at: '2026-12-07',
-        blind_spots: [],
-        suspects: [],
+        checked_at: '2026-12-14',
+        findings: [],
+        orphan_notes: [],
       }, null, 2));
       const staleAuditRes = await runScript(FACT_CHECK, ['audit', staleAuditPath]);
       const staleGateRes = await runScript(FACT_CHECK, ['gate', staleAuditPath]);
@@ -853,14 +925,14 @@ export async function runV3UnifiedCliEvals({ ok, bad }) {
       const surfUnstamped = await runScript(FACT_CHECK, ['surface', staleArt, '--source-index', unstampedIdxPath, '--out', unstampedSurfPath]);
       const unstampedAuditPath = join(staleWork, 'unstamped-audit.json');
       writeFileSync(unstampedAuditPath, JSON.stringify({
-        contract_version: 'fact-audit/1.1.0',
+        contract_version: 'fact-audit/2.0.0',
         artifact: { path: 'claim.md', sha256: sha(readFileSync(staleArt)) },
-        source_index: { path: 'source-index.json', index_sha256: newIdxDoc.index_sha256, read_at: '2026-12-07' },
+        source_index: { path: 'source-index.json', index_sha256: newIdxDoc.index_sha256, read_at: '2026-12-14' },
         surface: { path: 'unstamped-surface.json', sha256: surfUnstamped.out.surface_sha256, unmatched_count: surfUnstamped.out.unmatched_in_sources.length },
         checker: 'evals',
-        checked_at: '2026-12-07',
-        blind_spots: [],
-        suspects: [],
+        checked_at: '2026-12-14',
+        findings: [],
+        orphan_notes: [],
       }, null, 2));
       const unstampedGateRes = await runScript(FACT_CHECK, ['gate', unstampedAuditPath]);
 

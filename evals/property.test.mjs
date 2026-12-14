@@ -2,10 +2,10 @@
 /**
  * Zero-dependency seeded property-based test suite for planners-fact-check.
  *
- * Covers Invariant Classes 1–5 (ADR-0019 / Ticket #06):
- *   1. `surface` canonical SHA-256 tamper detection
- *   2. Surface scanning invariance across Emoji surrogate pairs, signed negatives, adjacent years & compound Chinese numerals
- *   3. Derived-calc rounding + relative-error tolerance bounds (exact ops, bounded rounding, no caller tolerance, required reported/recomputed)
+ * Covers Invariant Classes 1–5 (ADR-0019 / ADR-0004):
+ *   1. `surface` (`fact-surface/2.0.0`) canonical SHA-256 tamper detection
+ *   2. Surface scanning invariance across UTF-16 Emoji masking, signed negatives, alphanumeric boundary immunity, adjacent years, companion marker masking & symmetric scale normalization
+ *   3. Derived-calc exact ops, <10 valid rounding vs wrong-direction/sub-unit distortion, unified % scaling, ^ exponentiation & forbidden caller tolerance
  *   4. Concurrent async & cross-process file-lock mutual exclusion & linearizability
  *   5. ESM API (`scripts/api.mjs`) vs CLI subprocess (`scripts/fact-check.mjs`) equivalence
  *
@@ -24,7 +24,6 @@ import { runFactCheck } from '../scripts/api.mjs';
 import { withFileLock } from '../scripts/lib/atomic-io.mjs';
 import { verifyDerivedCheck } from '../scripts/lib/derived-calc.mjs';
 import { computeIndexSha256 } from '../scripts/lib/json-hash.mjs';
-import { parseCjkNumberValue } from '../scripts/lib/surface-core.mjs';
 import { assertProperty, assertPropertyAsync, checkProperty, gen } from './prop-engine.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -37,7 +36,7 @@ function makeValidSourceIndex(dir, sourceText, sourceFileName = 'source.md') {
   const srcPath = path.join(dir, sourceFileName);
   fs.writeFileSync(srcPath, sourceText, 'utf8');
   const idx = {
-    contract_version: 'source-index/3.0.0',
+    contract_version: 'source-index/4.0.0',
     source_root: '.',
     index_sha256: null,
     sources: [{
@@ -47,9 +46,7 @@ function makeValidSourceIndex(dir, sourceText, sourceFileName = 'source.md') {
         sha256: sha256(Buffer.from(sourceText, 'utf8')),
         bytes: Buffer.byteLength(sourceText, 'utf8'),
       },
-      kind: 'document',
       provenance: 'source',
-      role: '原始测试底稿',
       audit_layer: {
         mode: 'source_file',
         path: null,
@@ -59,8 +56,8 @@ function makeValidSourceIndex(dir, sourceText, sourceFileName = 'source.md') {
         method: null,
         anchor_marks: null,
       },
-      coverage: { status: 'full', read_scope: '全文', reason: null, impact_if_incomplete: null, counts: null },
-      anchors: [{ kind: 'section', value: '正文' }],
+      coverage: { status: 'full', read_scope: '全文', reason: null, impact_if_incomplete: null },
+      meta: { kind: 'document', role: '原始测试底稿', anchors: [{ kind: 'section', value: '正文' }] },
     }],
     blind_spots: [],
   };
@@ -99,7 +96,7 @@ test('Class 1: surface canonical SHA-256 tamper detection blocks ANY mutation of
       'empty_unmatched',
       'drop_one_unmatched',
       'mutate_unmatched_surface',
-      'mutate_candidates_count',
+      'mutate_numbers_scanned',
       'lie_audit_unmatched_count',
       'tamper_surface_source_index_sha',
     ),
@@ -122,28 +119,27 @@ test('Class 1: surface canonical SHA-256 tamper detection blocks ANY mutation of
     const surfRes = await runFactCheck(['surface', draftPath, '--source-index', idxPath, '--out', surfPath]);
     assert.equal(surfRes.status, 0);
     const surfDoc = JSON.parse(fs.readFileSync(surfPath, 'utf8'));
+    assert.equal(surfDoc.contract_version, 'fact-surface/2.0.0');
+    assert.equal(surfDoc.candidates, undefined);
     assert.ok(surfDoc.unmatched_in_sources.length >= orphanNums.length);
 
     const auditDoc = {
-      contract_version: 'fact-audit/1.1.0',
+      contract_version: 'fact-audit/2.0.0',
       artifact: { path: 'draft.md', sha256: sha256(Buffer.from(draftText, 'utf8')) },
-      source_index: { path: 'source-index.json', index_sha256: idx.index_sha256, read_at: '2026-12-09' },
+      source_index: { path: 'source-index.json', index_sha256: idx.index_sha256, read_at: '2026-12-14T00:00:00Z' },
       surface: {
         path: 'surface.json',
         sha256: surfDoc.surface_sha256,
         unmatched_count: surfDoc.unmatched_in_sources.length,
       },
       checker: 'property-test',
-      checked_at: '2026-12-09',
-      blind_spots: [],
-      suspects: surfDoc.unmatched_in_sources.map((u) => ({
-        id: u.id,
+      checked_at: '2026-12-14T00:00:00Z',
+      findings: [],
+      orphan_notes: surfDoc.unmatched_in_sources.map((u) => ({
+        surface_id: u.id,
         surface: u.surface,
-        location: { line: u.line },
-        kind: 'unsourced',
-        class: 'non_factual',
-        verdict: 'correct',
-        decided_by: 'agent',
+        line: u.line,
+        category: 'non_factual',
         note: '测试占位说明',
       })),
     };
@@ -160,13 +156,13 @@ test('Class 1: surface canonical SHA-256 tamper detection blocks ANY mutation of
     if (mutationKind === 'empty_unmatched') {
       tamperedSurf.unmatched_in_sources = [];
       tamperedAudit.surface.unmatched_count = 0;
-      tamperedAudit.suspects = [];
+      tamperedAudit.orphan_notes = [];
     } else if (mutationKind === 'drop_one_unmatched') {
       tamperedSurf.unmatched_in_sources.pop();
     } else if (mutationKind === 'mutate_unmatched_surface') {
       tamperedSurf.unmatched_in_sources[0].surface = `${tamperedSurf.unmatched_in_sources[0].surface}9`;
-    } else if (mutationKind === 'mutate_candidates_count') {
-      tamperedSurf.candidates.push({ id: 'c-fake', line: 1, surface: '999999', matched: ['number'], class_hint: 'quoted', context: 'fake' });
+    } else if (mutationKind === 'mutate_numbers_scanned') {
+      tamperedSurf.counts.numbers_scanned += 1;
     } else if (mutationKind === 'lie_audit_unmatched_count') {
       tamperedAudit.surface.unmatched_count = Math.max(0, tamperedAudit.surface.unmatched_count - 1);
     } else if (mutationKind === 'tamper_surface_source_index_sha') {
@@ -194,12 +190,13 @@ test('Class 1: surface canonical SHA-256 tamper detection blocks ANY mutation of
   }, { name: 'surface_sha256_tamper', runs: 25 });
 });
 
-test('Class 2: surface scanning invariance across Emoji surrogate pairs, signed negatives, adjacent years & compound Chinese numerals', async (t) => {
+test('Class 2: surface scanning invariance across UTF-16 Emoji masking, signed negatives, alphanumeric immunity, adjacent years, companion markers & symmetric scale normalization', async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fc-prop-c2-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
   const EMOJIS = ['😀', '🚀', '📊', '🔥', '🧪', '🎯', '💡', '📈'];
-  const CJK_DIGIT = ['', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
+  const IDIOMS = ['一成不变', '千万不要', '几万家门店', '百分之百重视'];
+  const ALPHANUM_FIXED = ['B2B', '5G', 'Q3', 'P07', 'H1', 'v2', 'SKU01', 'GPT-4', 'COVID-19', 'ISO-9001'];
 
   const scanGen = gen.record({
     emojisBefore: gen.array(gen.constantFrom(...EMOJIS), { minLength: 1, maxLength: 5 }),
@@ -209,11 +206,15 @@ test('Class 2: surface scanning invariance across Emoji surrogate pairs, signed 
     signedMag: gen.int(11, 95),
     yearA: gen.int(1998, 2022),
     yearGap: gen.int(1, 5),
-    yiHead: gen.int(1, 9),
-    qianWan: gen.int(1, 9),
-    wanHead: gen.int(1, 9),
-    qianTail: gen.int(1, 9),
-    chengBase: gen.int(1, 8),
+    pageMarkerNum: gen.int(201, 299),
+    pctBase: gen.int(15, 85),
+    pctFrac: gen.int(1, 4),
+    wanTenths: gen.int(11, 89),
+    yiTenths: gen.int(11, 49),
+    driftInt: gen.int(310, 390),
+    alphanumId: gen.int(10, 99),
+    idiom: gen.constantFrom(...IDIOMS),
+    fixedToken: gen.constantFrom(...ALPHANUM_FIXED),
   });
 
   let iter = 0;
@@ -223,73 +224,53 @@ test('Class 2: surface scanning invariance across Emoji surrogate pairs, signed 
     fs.mkdirSync(runDir, { recursive: true });
 
     const yearB = tc.yearA + tc.yearGap;
-    const cjkYiExpr = `${CJK_DIGIT[tc.yiHead]}亿${CJK_DIGIT[tc.qianWan]}千万`;
-    const cjkYiVal = tc.yiHead * 1e8 + tc.qianWan * 1e7;
-    const cjkWanExpr = `${CJK_DIGIT[tc.wanHead]}万${CJK_DIGIT[tc.qianTail]}千`;
-    const cjkWanVal = tc.wanHead * 1e4 + tc.qianTail * 1e3;
-    const cjkChengExpr = `${CJK_DIGIT[tc.chengBase]}成半`;
-    const cjkChengPct = tc.chengBase * 10 + 5;
+    const shareDecimal = ((tc.pctBase * 10 + tc.pctFrac) / 1000).toFixed(3); // e.g. 0.654 -> 65% & 65.4%
+    const sharePctExact = (tc.pctBase + tc.pctFrac / 10).toFixed(1);
+    const wanExact = tc.wanTenths * 1000; // e.g. 12000 <-> 1.2万
+    const wanShort = (tc.wanTenths / 10).toFixed(1);
+    const yiExact = tc.yiTenths * 10_000_000; // e.g. 150000000 <-> 1.5亿
+    const yiShort = (tc.yiTenths / 10).toFixed(1);
 
-    // Direct parser arithmetic invariance for compound Chinese numerals
-    assert.equal(parseCjkNumberValue(cjkYiExpr)?.numVal, cjkYiVal, `parseCjkNumberValue(${cjkYiExpr})`);
-    assert.equal(parseCjkNumberValue(cjkWanExpr)?.numVal, cjkWanVal, `parseCjkNumberValue(${cjkWanExpr})`);
-    assert.equal(parseCjkNumberValue(cjkChengExpr)?.numVal, cjkChengPct, `parseCjkNumberValue(${cjkChengExpr})`);
-
-    // Source has +signedMag% (positive!), matching realNum, matching years, plus a verified_analysis artifact
-    // carrying exact Arabic equivalents for the compound Chinese numerals (testing numeric equivalence matching).
-    const sourceText = `原始指标：销量 ${tc.realNum} 件，同比变动 +${tc.signedMag}%，覆盖 ${tc.yearA} 与 ${yearB} 年度。\n`;
+    // Ordinary readable sources (source_file + audit_companion) carry unscaled & scaled figures + === PAGE n === marker
+    const sourceText = [
+      `原始指标：销量 ${tc.realNum} 件，同比变动 +${tc.signedMag}%，覆盖 ${tc.yearA} 与 ${yearB} 年度。`,
+      `占比 ${shareDecimal}，客单 ${wanExact} 元，总盘 ${yiShort}亿，基线 ${tc.driftInt} 家。`,
+    ].join('\n') + '\n';
     const srcPath = path.join(runDir, 'source.md');
     fs.writeFileSync(srcPath, sourceText, 'utf8');
-    const resultsJson = JSON.stringify({
-      results: {
-        m_yi: { value: cjkYiVal, unit: '元' },
-        m_wan: { value: cjkWanVal, unit: '家' },
-        m_cheng: { value: cjkChengPct, unit: '%' },
-      },
-    }, null, 2);
-    const resultsPath = path.join(runDir, 'analysis-results.json');
-    fs.writeFileSync(resultsPath, resultsJson, 'utf8');
-    const manifestJson = JSON.stringify({
-      contract_version: 'verified-analysis/1.0.0',
-      producer: 'property-test',
-      analysis_artifacts: [{ role: 'analysis_results', path: 'analysis-results.json', sha256: sha256(Buffer.from(resultsJson, 'utf8')) }],
-    }, null, 2);
-    const manifestPath = path.join(runDir, 'verified-analysis.json');
-    fs.writeFileSync(manifestPath, manifestJson, 'utf8');
+
+    const pdfPath = path.join(runDir, 'deck.pdf');
+    fs.writeFileSync(pdfPath, Buffer.from('%PDF-1.4\x00binary'));
+    const companionText = `=== PAGE ${tc.pageMarkerNum} ===\n=== DOCUMENT ===\n附注无额外数字。\n`;
+    const companionPath = path.join(runDir, 'deck.txt');
+    fs.writeFileSync(companionPath, companionText, 'utf8');
+
     const idx = {
-      contract_version: 'source-index/3.0.0',
+      contract_version: 'source-index/4.0.0',
       source_root: '.',
       index_sha256: null,
       sources: [
         {
           source_id: 'src-raw',
           origin: { path: 'source.md', sha256: sha256(Buffer.from(sourceText, 'utf8')), bytes: Buffer.byteLength(sourceText, 'utf8') },
-          kind: 'document',
           provenance: 'source',
-          role: '原始底稿',
           audit_layer: { mode: 'source_file', path: null, sha256: null, derived_from_sha256: null, snapshot_sha256: null, method: null, anchor_marks: null },
-          coverage: { status: 'full', read_scope: '全文', reason: null, impact_if_incomplete: null, counts: null },
-          anchors: [{ kind: 'section', value: '正文' }],
+          coverage: { status: 'full', read_scope: '全文', reason: null, impact_if_incomplete: null },
         },
         {
-          source_id: 'src-va',
-          origin: { path: 'analysis-results.json', sha256: sha256(Buffer.from(resultsJson, 'utf8')), bytes: Buffer.byteLength(resultsJson, 'utf8') },
-          kind: 'other',
-          provenance: 'verified_derived',
-          role: '结构化核验分析产物',
+          source_id: 'src-comp',
+          origin: { path: 'deck.pdf', sha256: sha256(fs.readFileSync(pdfPath)), bytes: fs.statSync(pdfPath).size },
+          provenance: 'source',
           audit_layer: {
-            mode: 'verified_analysis',
-            path: 'verified-analysis.json',
-            sha256: sha256(Buffer.from(manifestJson, 'utf8')),
-            derived_from_sha256: null,
+            mode: 'audit_companion',
+            path: 'deck.txt',
+            sha256: sha256(Buffer.from(companionText, 'utf8')),
+            derived_from_sha256: sha256(fs.readFileSync(pdfPath)),
             snapshot_sha256: null,
-            method: 'property-test',
-            anchor_marks: null,
-            derived_from_sources: ['src-raw'],
-            analysis_artifacts: [{ role: 'analysis_results', path: 'analysis-results.json', sha256: sha256(Buffer.from(resultsJson, 'utf8')) }],
+            method: 'pdftotext-layout',
+            anchor_marks: '=== PAGE n ===',
           },
-          coverage: { status: 'full', read_scope: '全量指标', reason: null, impact_if_incomplete: null, counts: null },
-          anchors: [{ kind: 'section', value: '指标' }],
+          coverage: { status: 'full', read_scope: '全文', reason: null, impact_if_incomplete: null },
         },
       ],
       blind_spots: [],
@@ -298,57 +279,65 @@ test('Class 2: surface scanning invariance across Emoji surrogate pairs, signed 
     const idxPath = path.join(runDir, 'source-index.json');
     fs.writeFileSync(idxPath, JSON.stringify(idx, null, 2), 'utf8');
 
-    // Draft has:
-    // - emojis + inline code `codeNum` (must remain masked!) + realNum after emojis
-    // - inverted sign -signedMag% (must be captured with minus sign and flagged unmatched against +signedMag%!)
-    // - adjacent years "yearA,yearB" (must NOT merge into 8-digit integer!)
-    // - compound Chinese numerals matching source (must be captured AND matched against source pool!)
     const draftText = [
       `${tc.emojisBefore.join('')} 调试编号 \`${tc.codeNum}\` ${tc.emojisMid.join('')} 实测销量 ${tc.realNum} 件。`,
       `${tc.emojisBefore[0]} 报告称同比变化 -${tc.signedMag}%（符号翻转检验）。`,
-      `跨年区间 ${tc.yearA},${yearB} 期间表现稳定。`,
-      `总计约${cjkYiExpr}，渠道触达${cjkWanExpr}，满意度达${cjkChengExpr}。`,
+      `跨年区间 ${tc.yearA},${yearB} 与范围 ${tc.yearA}-${yearB} 期间表现稳定。`,
+      `标识 ${tc.fixedToken}、SKU${tc.alphanumId}、ISO-${tc.alphanumId} 与习惯用语${tc.idiom}不应产生孤儿。`,
+      `对称归一：占比 ${tc.pctBase}%（精确 ${sharePctExact}%），客单 ${wanShort}万，总盘 ${yiExact.toLocaleString('en-US')} 元。`,
+      `必须拦下：页码幻觉 ${tc.pageMarkerNum}，整数漂移 ${tc.driftInt + 1}。`,
     ].join('\n') + '\n';
     const draftPath = path.join(runDir, 'draft.md');
     fs.writeFileSync(draftPath, draftText, 'utf8');
 
+    const standalone = await runFactCheck(['surface', draftPath]);
+    assert.equal(standalone.status, 0);
+    assert.equal(standalone.json.contract_version, 'fact-surface/2.0.0');
+    assert.equal(standalone.json.candidates, undefined);
+    const surfaces = standalone.json.numbers.map((n) => n.surface);
+
     const res = await runFactCheck(['surface', draftPath, '--source-index', idxPath]);
     assert.equal(res.status, 0);
-    const candidates = res.json.candidates;
-    const surfaces = candidates.map((c) => c.surface);
+    assert.equal(res.json.contract_version, 'fact-surface/2.0.0');
     const unmatchedSurfaces = res.json.unmatched_in_sources.map((u) => u.surface);
 
     // 1. Emoji UTF-16 alignment: code span stays masked, realNum is extracted cleanly
-    assert.equal(surfaces.includes(String(tc.codeNum)), false, `inline code ${tc.codeNum} must stay masked even after surrogate-pair emojis`);
+    assert.equal(surfaces.includes(String(tc.codeNum)), false, `inline code ${tc.codeNum} must stay masked after emojis`);
     assert.equal(surfaces.includes(String(tc.realNum)), true, `real number ${tc.realNum} must be extracted after emojis`);
 
     // 2. Signed negative preserved and NOT falsely matched by +signedMag
     assert.equal(surfaces.includes(`-${tc.signedMag}`), true, `negative sign -${tc.signedMag} must be preserved`);
     assert.equal(unmatchedSurfaces.includes(`-${tc.signedMag}`), true, `-${tc.signedMag}% must be flagged unmatched against +${tc.signedMag}%`);
 
-    // 3. Adjacent years split cleanly (never glued as yearA+yearB)
+    // 3. Adjacent years & range split cleanly
     assert.equal(surfaces.includes(String(tc.yearA)), true);
     assert.equal(surfaces.includes(String(yearB)), true);
-    assert.equal(surfaces.includes(`${tc.yearA},${yearB}`), false, 'adjacent years must never glue into comma-grouped number');
+    assert.equal(surfaces.includes(`${tc.yearA},${yearB}`), false, 'adjacent years must never glue');
+    assert.equal(surfaces.includes(`-${yearB}`), false, 'range endpoint must stay positive');
 
-    // 4. Compound Chinese numerals captured and resolved against exact Arabic equivalents in source
-    assert.equal(surfaces.includes(cjkYiExpr), true, `must capture ${cjkYiExpr}`);
-    assert.equal(surfaces.includes(cjkWanExpr), true, `must capture ${cjkWanExpr}`);
-    assert.equal(surfaces.includes(cjkChengExpr), true, `must capture ${cjkChengExpr}`);
-    assert.equal(unmatchedSurfaces.includes(cjkYiExpr), false, `${cjkYiExpr} should match ${cjkYiVal} in source`);
-    assert.equal(unmatchedSurfaces.includes(cjkWanExpr), false, `${cjkWanExpr} should match ${cjkWanVal} in source`);
-    assert.equal(unmatchedSurfaces.includes(cjkChengExpr), false, `${cjkChengExpr} should match ${cjkChengPct}% in source`);
-  }, { name: 'surface_emoji_sign_year_cjk', runs: 30 });
+    // 4. Alphanumeric boundary & Chinese idiom immunity (line 4 produces zero numbers)
+    const line4Nums = standalone.json.numbers.filter((n) => n.line === 4);
+    assert.deepEqual(line4Nums, [], `alphanumeric identifiers & idioms must not leak: ${JSON.stringify(line4Nums)}`);
+
+    // 5. Symmetric scale & rounding normalization on ordinary source_file (line 5 produces zero orphans)
+    const line5Orphans = res.json.unmatched_in_sources.filter((u) => u.line === 5);
+    assert.deepEqual(line5Orphans, [], `ordinary source symmetric normalization failed: ${JSON.stringify(line5Orphans)}`);
+
+    // 6. Companion page-marker stripping & integer drift rejection (line 6 catches both)
+    assert.equal(unmatchedSurfaces.includes(String(tc.pageMarkerNum)), true, `=== PAGE ${tc.pageMarkerNum} === must NOT mask fabricated ${tc.pageMarkerNum}`);
+    assert.equal(unmatchedSurfaces.includes(String(tc.driftInt + 1)), true, `integer drift ${tc.driftInt} -> ${tc.driftInt + 1} must be flagged`);
+  }, { name: 'surface_v2_invariants', runs: 30 });
 });
 
-test('Class 3: derived-calc rounding + relative-error tolerance bounds, forbidden caller tolerance & required reported/recomputed', () => {
+test('Class 3: derived-calc exact ops, <10 valid rounding vs wrong-direction/sub-unit distortion, unified % scaling, ^ exponentiation & forbidden tolerance', () => {
   const runVerify = (check) => {
     const errors = [];
     const warnings = [];
     verifyDerivedCheck(
-      { check, verdict: 'correct' },
-      'suspect[0]',
+      { surface_id: 'u1', surface: 'test', line: 1, category: 'derived', check },
+      'orphan_notes[0](u1)',
       {
+        mode: 'orphan',
         strictCheckRequired: true,
         err: (code, message) => errors.push({ code, message }),
         warn: (code, message) => warnings.push({ code, message }),
@@ -357,7 +346,7 @@ test('Class 3: derived-calc rounding + relative-error tolerance bounds, forbidde
     return { errors, warnings, codes: errors.map((e) => e.code) };
   };
 
-  // 3a. Exact ops (sum / diff / product): exact passes, any >= 1e-4 perturbation fails
+  // 3a. Exact ops (sum / diff / product): exact passes without recomputed/agrees, any >= 1e-3 perturbation fails
   const exactGen = gen.record({
     op: gen.constantFrom('sum', 'diff', 'product'),
     a: gen.int(-500, 500),
@@ -366,17 +355,14 @@ test('Class 3: derived-calc rounding + relative-error tolerance bounds, forbidde
   });
   assertProperty(exactGen, ({ op, a, b, delta }) => {
     const exact = op === 'sum' ? a + b : op === 'diff' ? a - b : a * b;
-    const ok = runVerify({ op, values: [a, b], reported: exact, recomputed: exact, agrees: true });
-    assert.deepEqual(ok.codes, [], `exact ${op}(${a},${b})=${exact} must pass`);
+    const ok = runVerify({ op, values: [a, b], reported: exact });
+    assert.deepEqual(ok.codes, [], `exact ${op}(${a},${b})=${exact} must pass without recomputed/agrees`);
 
-    const badRep = runVerify({ op, values: [a, b], reported: exact + delta, recomputed: exact, agrees: true });
+    const badRep = runVerify({ op, values: [a, b], reported: exact + delta });
     assert.ok(badRep.codes.includes('derived_mismatch'), `perturbed reported for exact ${op} must fail`);
-
-    const badRec = runVerify({ op, values: [a, b], reported: exact, recomputed: exact + delta, agrees: true });
-    assert.ok(badRec.codes.includes('derived_recompute_mismatch'), `perturbed recomputed for exact ${op} must fail`);
   }, { name: 'derived_exact_ops', runs: 60 });
 
-  // 3b. Ratio / pct / growth: genuine rounding within <= 5% relative error passes; > 5% relative error ALWAYS fails even if |diff| <= 0.5
+  // 3b. Ratio / pct / growth & equivalent formula: true half-ULP + leading-digit floor, unified % scaling, forbidden tolerance
   const ratioGen = gen.record({
     op: gen.constantFrom('pct', 'growth', 'ratio'),
     num: gen.int(20, 500),
@@ -385,53 +371,88 @@ test('Class 3: derived-calc rounding + relative-error tolerance bounds, forbidde
     callerTol: gen.float(0.001, 1e6),
   });
   assertProperty(ratioGen, ({ op, num, den, decimals, callerTol }) => {
-    const trueVal = op === 'pct'
-      ? (num / den) * 100
+    const mathVal = op === 'pct'
+      ? num / den
       : op === 'growth'
-        ? ((num - den) / den) * 100
-        : (num / den);
+        ? (num - den) / den
+        : num / den;
+    const dispVal = op === 'ratio' ? mathVal : mathVal * 100;
     const fmt = (v, d) => (op === 'ratio' ? v.toFixed(d) : `${v.toFixed(d)}%`);
-    const roundedNum = Number(trueVal.toFixed(decimals));
-    const relErr = Math.abs(trueVal) > 1e-12 ? Math.abs(trueVal - roundedNum) / Math.abs(trueVal) : Math.abs(trueVal - roundedNum);
+    const ulpOnDisp = 10 ** (-decimals);
+    const roundedStr = fmt(dispVal, decimals);
+    const equivFormula = op === 'growth' ? `(${num} - ${den}) / ${den}` : `${num} / ${den}`;
 
-    if (relErr <= 0.049) {
-      const roundedStr = fmt(trueVal, decimals);
-      const ok = runVerify({ op, numerator: num, denominator: den, reported: roundedStr, recomputed: fmt(trueVal, 4), agrees: true });
-      assert.deepEqual(ok.codes, [], `genuine rounding ${roundedStr} for true=${trueVal} must pass`);
+    if (Math.abs(dispVal) >= ulpOnDisp || Math.abs(dispVal - Number(dispVal.toFixed(decimals))) <= 1e-9) {
+      const okOp = runVerify({ op, numerator: num, denominator: den, reported: roundedStr });
+      assert.deepEqual(okOp.codes, [], `genuine rounding ${roundedStr} for ${op}(${num},${den})=${dispVal} must pass`);
+      const okFormula = runVerify({ formula: equivFormula, reported: roundedStr });
+      assert.deepEqual(okFormula.codes, [], `formula ${equivFormula} -> ${roundedStr} must match op=${op} identically`);
     }
 
-    // Large relative error (> 15%) must ALWAYS fail even when reported as integer
-    const inflated = Math.abs(trueVal) < 1 ? trueVal + 0.4 : trueVal * 1.25;
-    const bad = runVerify({ op, numerator: num, denominator: den, reported: fmt(inflated, decimals), recomputed: fmt(trueVal, 4), agrees: true });
-    assert.ok(bad.codes.includes('derived_mismatch'), `inflated ${inflated} vs true ${trueVal} MUST fail`);
+    // Wrong-direction / off-by-1 ULP rounding MUST ALWAYS fail
+    const roundedNum = Number(dispVal.toFixed(decimals));
+    const wrongDir = roundedNum >= dispVal
+      ? roundedNum + ulpOnDisp
+      : roundedNum - ulpOnDisp;
+    const bad = runVerify({ op, numerator: num, denominator: den, reported: fmt(wrongDir, decimals) });
+    assert.ok(bad.codes.includes('derived_mismatch'), `off-by-ULP ${wrongDir} vs ${dispVal} MUST fail`);
 
     // Caller-supplied tolerance is ALWAYS forbidden
     const tolRes = runVerify({
       op,
       numerator: num,
       denominator: den,
-      reported: fmt(trueVal, 2),
-      recomputed: fmt(trueVal, 4),
+      reported: fmt(dispVal, 2),
       tolerance: callerTol,
-      agrees: true,
     });
     assert.ok(tolRes.codes.includes('derived_tolerance_forbidden'), 'caller tolerance MUST be forbidden');
 
-    // Missing reported or recomputed ALWAYS fails
-    const noRep = runVerify({ op, numerator: num, denominator: den, recomputed: fmt(trueVal, 4), agrees: true });
+    // Missing reported ALWAYS fails
+    const noRep = runVerify({ op, numerator: num, denominator: den });
     assert.ok(noRep.codes.includes('derived_reported_required'));
-    const noRec = runVerify({ op, numerator: num, denominator: den, reported: fmt(trueVal, 2), agrees: true });
-    assert.ok(noRec.codes.includes('derived_recomputed_required'));
   }, { name: 'derived_rounding_bounds', runs: 60 });
 
-  // 3c. Explicit small-number 100% relative error (0.5 reported as 1) MUST fail
-  const smallGen = gen.record({
+  // 3c. < 10% nearest-unit rounding passes; wrong-direction & sub-unit distortion (0.5 -> 1, 0.5% -> 1%) fail
+  const smallPctGen = gen.record({
+    intPct: gen.int(1, 9),
+    tenths: gen.int(1, 4),
     den: gen.int(2, 200),
   });
-  assertProperty(smallGen, ({ den }) => {
-    const halfRatio = runVerify({ op: 'ratio', numerator: den, denominator: den * 2, reported: '1', recomputed: '0.5', agrees: true });
-    assert.ok(halfRatio.codes.includes('derived_mismatch'), '0.5 rounded to 1 (100% relative error) MUST be rejected');
-  }, { name: 'derived_small_number_relative_cap', runs: 30 });
+  assertProperty(smallPctGen, ({ intPct, tenths, den }) => {
+    const num = intPct * 10 + tenths; // e.g. 74 / 1000 = 7.4%
+    const okOp = runVerify({ op: 'pct', numerator: num, denominator: 1000, reported: `${intPct}%` });
+    assert.deepEqual(okOp.codes, [], `${num}/1000 -> ${intPct}% must pass`);
+    const okFormula = runVerify({ formula: `${num} / 1000`, reported: `${intPct}%` });
+    assert.deepEqual(okFormula.codes, [], `formula ${num}/1000 -> ${intPct}% must pass`);
+
+    const badDir = runVerify({ op: 'pct', numerator: num, denominator: 1000, reported: `${intPct + 1}%` });
+    assert.ok(badDir.codes.includes('derived_mismatch'), `${num}/1000 -> ${intPct + 1}% wrong-direction MUST fail`);
+
+    const halfRatio = runVerify({ op: 'ratio', numerator: den, denominator: den * 2, reported: '1' });
+    assert.ok(halfRatio.codes.includes('derived_mismatch'), '0.5 -> 1 sub-unit distortion MUST fail');
+    const halfPct = runVerify({ op: 'pct', numerator: den, denominator: den * 200, reported: '1%' });
+    assert.ok(halfPct.codes.includes('derived_mismatch'), '0.5% -> 1% sub-unit distortion MUST fail');
+  }, { name: 'derived_small_pct_and_subunit', runs: 40 });
+
+  // 3d. Exponentiation (^) CAGR & compounding deterministic verification
+  const cagrGen = gen.record({
+    start: gen.int(50, 500),
+    endMultTenths: gen.int(12, 45),
+    years: gen.int(2, 6),
+    ratePct: gen.int(3, 25),
+  });
+  assertProperty(cagrGen, ({ start, endMultTenths, years, ratePct }) => {
+    const end = Math.round(start * (endMultTenths / 10));
+    const cagr = ((end / start) ** (1 / years)) - 1;
+    const cagrStr = `${(cagr * 100).toFixed(1)}%`;
+    const okCagr = runVerify({ formula: `(${end} / ${start}) ^ (1 / ${years}) - 1`, reported: cagrStr });
+    assert.deepEqual(okCagr.codes, [], `CAGR (${end}/${start})^(1/${years})-1 -> ${cagrStr} must pass`);
+
+    const compounded = start * ((1 + ratePct / 100) ** years);
+    const compStr = compounded.toFixed(1);
+    const okComp = runVerify({ formula: `${start} * (1 + ${ratePct}%) ^ ${years}`, reported: compStr });
+    assert.deepEqual(okComp.codes, [], `compounding ${start}*(1+${ratePct}%)^${years} -> ${compStr} must pass`);
+  }, { name: 'derived_exponentiation_cagr', runs: 40 });
 });
 
 test('Class 4: concurrent async & cross-process file-lock mutual exclusion and linearizability (zero lost updates, zero deadlock)', async (t) => {
@@ -512,19 +533,23 @@ test('Class 4: concurrent async & cross-process file-lock mutual exclusion and l
   }, { name: 'cross_process_lock_linearizability', runs: 4 });
 });
 
-test('Class 5: ESM API (scripts/api.mjs) vs CLI subprocess (scripts/fact-check.mjs) equivalence across randomized valid/invalid payloads', async (t) => {
+test('Class 5: ESM API (scripts/api.mjs) vs CLI subprocess (scripts/fact-check.mjs) equivalence across randomized v4.0 valid/invalid payloads', async (t) => {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fc-prop-c5-')));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
   const payloadGen = gen.record({
     scenario: gen.constantFrom(
-      'register_valid_source',
-      'register_repaired_and_preserve',
+      'register_valid_flat',
+      'register_json_artifacts_and_meta',
+      'register_json_replaces',
       'register_invalid_legacy_provenance',
-      'register_missing_role',
+      'register_invalid_legacy_dialect',
       'register_unread_valid',
+      'remove_valid_entry',
       'surface_scan',
       'surface_nested_out',
+      'audit_init_scaffold',
+      'gate_v2_derived',
       'unknown_flag',
     ),
     sourceIdSuffix: gen.string({ minLength: 2, maxLength: 8, alphabet: 'abcdefghijklmnopqrstuvwxyz0123456789' }),
@@ -545,71 +570,127 @@ test('Class 5: ESM API (scripts/api.mjs) vs CLI subprocess (scripts/fact-check.m
       fs.writeFileSync(rawFile, `# 数据\n样本规模 ${numVal} 条，增长 12%。\n`, 'utf8');
       fs.writeFileSync(path.join(dir, 'dirty.csv'), `id,val\n1,${numVal}\nid,val\n2,12\n`, 'utf8');
       fs.writeFileSync(path.join(dir, 'clean.csv'), `id,val\n1,${numVal}\n2,12\n`, 'utf8');
-      fs.writeFileSync(path.join(dir, 'repair.py'), 'print("ok")\n', 'utf8');
-      fs.writeFileSync(path.join(dir, 'repair-log.md'), `# Repair\n- fixed ${numVal}\n`, 'utf8');
+      fs.writeFileSync(path.join(dir, 'check.log'), `# Log\n- checked ${numVal}\n`, 'utf8');
       fs.writeFileSync(path.join(dir, 'norm.jsonl'), `{"record_id":"1","val":${numVal}}\n`, 'utf8');
       return { rawFile, idxPath: path.join(dir, 'source-index.json') };
     };
     const eSetup = setupPair(esmDir);
     const cSetup = setupPair(cliDir);
 
+    const sid = `src-${sourceIdSuffix}`;
+    let stdinPayload;
     const buildArgv = (s) => {
-      const sid = `src-${sourceIdSuffix}`;
-      if (scenario === 'register_valid_source') {
-        return ['ledger', 'register', s.idxPath, '--id', sid, '--path', 'doc.md', '--kind', 'document', '--provenance', 'source', '--role', '原始文档', '--stamp'];
+      if (scenario === 'register_valid_flat') {
+        return ['ledger', 'register', s.idxPath, '--id', sid, '--path', 'doc.md', '--provenance', 'source', '--stamp'];
       }
       if (scenario === 'register_invalid_legacy_provenance') {
-        return ['ledger', 'register', s.idxPath, '--id', sid, '--path', 'doc.md', '--kind', 'document', '--provenance', legacyEnum, '--role', '测试'];
+        return ['ledger', 'register', s.idxPath, '--id', sid, '--path', 'doc.md', '--provenance', legacyEnum];
       }
-      if (scenario === 'register_missing_role') {
-        return ['ledger', 'register', s.idxPath, '--id', sid, '--path', 'doc.md', '--kind', 'document', '--provenance', 'source'];
+      if (scenario === 'register_invalid_legacy_dialect') {
+        stdinPayload = JSON.stringify({ id: sid, path: 'doc.md', kind: 'document', role: '旧方言', provenance: 'source' });
+        return ['ledger', 'register', s.idxPath, '--json-stdin'];
       }
       if (scenario === 'register_unread_valid') {
-        return ['ledger', 'register', s.idxPath, '--id', sid, '--path', 'missing.pdf', '--kind', 'document', '--coverage', 'unread', '--reason', '未获取', '--impact', '缺附录数据', '--stamp'];
+        return ['ledger', 'register', s.idxPath, '--id', sid, '--path', 'missing.pdf', '--coverage', 'unread', '--reason', '未获取', '--impact', '缺附录数据', '--stamp'];
       }
-      if (scenario === 'register_repaired_and_preserve') {
-        return [
-          'ledger', 'register', s.idxPath, '--id', sid, '--path', 'dirty.csv', '--kind', 'workbook',
-          '--provenance', 'source', '--role', '修复表', '--mode', 'normalized_table', '--audit-path', 'norm.jsonl',
-          '--audit-method', `quanti-normalize | repaired_from: fix-${numVal}`,
-          '--analysis-artifacts', JSON.stringify([
-            { role: 'repaired_working_file', path: 'clean.csv' },
-            { role: 'repair_script', path: 'repair.py' },
-            { role: 'repair_log', path: 'repair-log.md' },
-          ]),
-          '--stamp', '--strict-files',
-        ];
+      if (scenario === 'register_json_artifacts_and_meta') {
+        stdinPayload = JSON.stringify({
+          source_id: sid,
+          origin: { path: 'dirty.csv' },
+          provenance: 'source',
+          audit_layer: {
+            mode: 'normalized_table',
+            path: 'norm.jsonl',
+            method: `custom-norm/v4-${numVal}`,
+            artifacts: [
+              { path: 'clean.csv', role: 'working_copy' },
+              { path: 'check.log', non_empty: true, role: 'log' },
+            ],
+          },
+          meta: { kind: 'workbook', role: '通用关联产物测试', seq: numVal },
+        });
+        return ['ledger', 'register', s.idxPath, '--json-stdin', '--stamp', '--strict-files'];
+      }
+      if (scenario === 'register_json_replaces') {
+        stdinPayload = JSON.stringify({
+          source_id: `${sid}-new`,
+          origin: { path: 'doc.md' },
+          provenance: 'source',
+          replaces: ['src-seed'],
+        });
+        return ['ledger', 'register', s.idxPath, '--json-stdin', '--stamp'];
+      }
+      if (scenario === 'remove_valid_entry') {
+        return ['ledger', 'remove', s.idxPath, '--id', 'src-seed'];
       }
       if (scenario === 'surface_nested_out') {
-        return ['surface', eSetup.rawFile, '--out', path.join('sub', `out-${sourceIdSuffix}`, 'surface.json')];
+        return ['surface', s.rawFile, '--out', path.join('sub', `out-${sourceIdSuffix}`, 'surface.json')];
       }
       if (scenario === 'surface_scan') {
-        // Read-only scan on identical canonical file path so artifact.path & surface_sha256 match byte-for-byte
-        return ['surface', eSetup.rawFile];
+        return ['surface', s.rawFile];
+      }
+      if (scenario === 'audit_init_scaffold') {
+        return ['audit', 'init', 'draft.md', '--source-index', 'source-index.json', '--surface', 'surface.json', '--out', 'fact-audit.json', '--checker', `chk-${sourceIdSuffix}`];
+      }
+      if (scenario === 'gate_v2_derived') {
+        return ['gate', 'fact-audit.json'];
       }
       return ['ledger', 'validate', s.idxPath, `--bad-${sourceIdSuffix}`];
     };
 
-    // Init ledgers first for ledger register scenarios
-    if (scenario.startsWith('register_')) {
+    if (scenario.startsWith('register_') || scenario === 'remove_valid_entry' || scenario === 'audit_init_scaffold' || scenario === 'gate_v2_derived') {
       const initE = await runFactCheck(['ledger', 'init', eSetup.idxPath, '--source-root', '.']);
       const initC = spawnSync(process.execPath, [CLI_PATH, 'ledger', 'init', cSetup.idxPath, '--source-root', '.'], { encoding: 'utf8' });
       assert.equal(initE.status, 0);
       assert.equal(initC.status, 0);
+      if (scenario === 'register_json_replaces' || scenario === 'remove_valid_entry') {
+        assert.equal((await runFactCheck(['ledger', 'register', eSetup.idxPath, '--id', 'src-seed', '--path', 'doc.md', '--provenance', 'source'])).status, 0);
+        assert.equal(spawnSync(process.execPath, [CLI_PATH, 'ledger', 'register', cSetup.idxPath, '--id', 'src-seed', '--path', 'doc.md', '--provenance', 'source'], { encoding: 'utf8' }).status, 0);
+      }
+      if (scenario === 'audit_init_scaffold' || scenario === 'gate_v2_derived') {
+        const draftText = `样本规模 ${numVal} 条，增长 12%，复购 7%，目标 ${numVal + 5}。\n`;
+        for (const [d, s] of [[esmDir, eSetup], [cliDir, cSetup]]) {
+          fs.writeFileSync(path.join(d, 'draft.md'), draftText, 'utf8');
+          assert.equal((await runFactCheck(['ledger', 'register', s.idxPath, '--id', 'src-doc', '--path', 'doc.md', '--provenance', 'source', '--stamp'])).status, 0);
+          const sf = await runFactCheck(['surface', 'draft.md', '--source-index', 'source-index.json', '--out', 'surface.json'], { cwd: d });
+          assert.equal(sf.status, 0);
+          if (scenario === 'gate_v2_derived') {
+            const initA = await runFactCheck(['audit', 'init', 'draft.md', '--source-index', 'source-index.json', '--surface', 'surface.json', '--out', 'fact-audit.json'], { cwd: d });
+            assert.equal(initA.status, 0);
+            const aud = JSON.parse(fs.readFileSync(path.join(d, 'fact-audit.json'), 'utf8'));
+            aud.orphan_notes = aud.orphan_notes.map((n) => (
+              n.surface === '7'
+                ? { ...n, category: 'derived', check: { op: 'pct', numerator: 74, denominator: 1000, reported: '7%' }, note: '74/1000=7.4%→7%' }
+                : { ...n, category: 'planned', note: '方案目标值' }
+            ));
+            fs.writeFileSync(path.join(d, 'fact-audit.json'), JSON.stringify(aud, null, 2) + '\n', 'utf8');
+          }
+        }
+      }
     }
 
     const eArgv = buildArgv(eSetup);
     const cArgv = buildArgv(cSetup);
 
-    const esmRes = await runFactCheck(eArgv, { cwd: esmDir });
-    const cliProc = spawnSync(process.execPath, [CLI_PATH, ...cArgv], { encoding: 'utf8', cwd: cliDir });
+    const esmRes = await runFactCheck(eArgv, { cwd: esmDir, ...(stdinPayload !== undefined ? { stdin: stdinPayload } : {}) });
+    const cliProc = spawnSync(process.execPath, [CLI_PATH, ...cArgv], {
+      encoding: 'utf8',
+      cwd: cliDir,
+      ...(stdinPayload !== undefined ? { input: stdinPayload } : {}),
+    });
     const cliRes = {
       status: cliProc.status ?? 1,
       stdout: cliProc.stdout ?? '',
       stderr: cliProc.stderr ?? '',
     };
 
-    const normalizeDirPaths = (str) => str.split(esmDir).join('<DIR>').split(cliDir).join('<DIR>');
+    const normalizeDirPaths = (str) => {
+      let out = str.split(esmDir).join('<DIR>').split(cliDir).join('<DIR>');
+      if (scenario === 'surface_scan' || scenario === 'surface_nested_out' || scenario === 'audit_init_scaffold') {
+        out = out.replace(/("surface_sha256":\s*")[a-f0-9]{64}(")/g, '$1<SURFACE_SHA>$2');
+      }
+      return out;
+    };
     assert.equal(esmRes.status, cliRes.status, `exit status mismatch on ${scenario}`);
     assert.equal(
       normalizeDirPaths(esmRes.stdout),
@@ -629,5 +710,5 @@ test('Class 5: ESM API (scripts/api.mjs) vs CLI subprocess (scripts/fact-check.m
         `resulting source-index.json bytes mismatch on ${scenario}`,
       );
     }
-  }, { name: 'esm_vs_cli_equivalence', runs: 20 });
+  }, { name: 'esm_vs_cli_equivalence', runs: 25 });
 });
