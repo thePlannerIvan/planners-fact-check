@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://demyth.info/skills/#planners-fact-check" title="在 Planner's Desk 展厅查看完整说明与安装">
-    <img src="https://demyth.info/skills/media/planners-fact-check-preview-v1.webp" alt="Planners Fact Check 产品交互演示：独立核查，专抓数字漂移" width="100%" />
+    <img src="https://demyth.info/skills/media/planners-fact-check-preview-v4.webp" alt="Planners Fact Check 产品交互演示：独立核查，专抓数字漂移" width="100%" />
   </a>
 </p>
 
