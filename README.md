@@ -1,11 +1,11 @@
-# Planners Fact Check
+# <img src="assets/planners-desk.svg" width="32" height="32" alt="" /> Planners Fact Check
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-2563eb)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%3E%3D20-339933)](https://nodejs.org)
 
 **写完报告、提案或文章准备交付前，用干净的独立上下文当“冷眼质检员”逐条回查原始资料：有没有漏记未读盲区？有没有把二手摘要当一手实锤？有没有算错百分比、写偏时间或编出资料里不存在的数字？**
 
-> 作者：阿祖不看 TVC（小红书同名）· [demyth.info](https://demyth.info) · [Lawyif@163.com](mailto:Lawyif@163.com)
+> [Planner’s Desk](https://demyth.info/skills/) · 作者：阿祖不看 TVC（小红书同名）· [demyth.info](https://demyth.info) · [Lawyif@163.com](mailto:Lawyif@163.com)
 
 ---
 
