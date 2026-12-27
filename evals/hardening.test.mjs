@@ -2301,11 +2301,11 @@ test('Slice 6.3 (Ticket #03): surface recursively inspects cross-project upstrea
 
 test('Slice 6.4 (Ticket #03): README & architecture document scripts/api.mjs ESM seam and entire package has zero forbidden glossary terms', async () => {
   const skillRoot = resolve(HERE, '..');
-  const readmeText = readFileSync(join(skillRoot, 'README.md'), 'utf8');
+  const readmeText = readFileSync(join(skillRoot, 'TECHNICAL.md'), 'utf8');
   const archText = readFileSync(join(skillRoot, 'references', 'architecture.md'), 'utf8');
 
   // 1. In-process ESM interface documented in README directory tree & architecture module/seam tables
-  assert.match(readmeText, /api\.mjs/, 'README.md directory structure must document scripts/api.mjs');
+  assert.match(readmeText, /api\.mjs/, 'TECHNICAL.md directory structure must document scripts/api.mjs');
   assert.match(archText, /scripts\/api\.mjs/, 'references/architecture.md must document scripts/api.mjs');
   assert.match(archText, /runFactCheck/, 'references/architecture.md must document runFactCheck ESM entry');
 
@@ -2903,6 +2903,7 @@ test('Ticket 09 Doc Hygiene: active docs stay v4.0-clean, zero retired drift, va
   const activeDocs = [
     'SKILL.md',
     'README.md',
+    'TECHNICAL.md',
     'GLOSSARY.md',
     'references/source-ledger.md',
     'references/fact-audit.md',
@@ -3009,9 +3010,8 @@ test('Ticket 09 Doc Hygiene: active docs stay v4.0-clean, zero retired drift, va
       'audit init',
       'audit_layer.artifacts[]',
     ],
-    'README.md': [
-      '阿祖不看 TVC',
-      '[demyth.info](https://demyth.info)',
+    'README.md': ['阿祖不看 TVC', '[demyth.info](https://demyth.info)', '](TECHNICAL.md)'],
+    'TECHNICAL.md': [
       'source-index/4.0.0',
       'fact-surface/2.0.0',
       'fact-audit/2.0.0',
