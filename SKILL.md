@@ -57,3 +57,4 @@ description: 管理来源台账（Source Index）并执行独立上下文事实�
 - 来源台账规范、规范 JSON 注册、文本层抽取与 `verified_analysis` 导入 → [references/source-ledger.md](references/source-ledger.md)
 - 独立核查派单、预扫边界、`fact-audit/2.0.0` 填报与复算门禁 → [references/fact-audit.md](references/fact-audit.md)
 - 术语定义与禁用别名 → [GLOSSARY.md](GLOSSARY.md)；架构接缝与全量回归（`node evals/run.mjs`）→ [references/architecture.md](references/architecture.md)
+- **可选网页批注**　普通阅读无需安装。仅在用户要求批注 HTML 时，在 `planners-annotate` 目录运行 `node scripts/annotate.mjs --entry <产物.html> --json`，按该 Skill 指引打开副本。缺失时提示 `npx skills add thePlannerIvan/planners-annotate` 和 `npx skills add thePlannerIvan/planners-review-core`。批注只作复核线索。回到原证据独立核查，保留来源、核查底稿和审批记录，不凭批注改写事实或放行。

@@ -51,7 +51,7 @@
 | `可继承的分析结果（verified_analysis）`交接 | `planners-quali-box` / `planners-quanti-box` → `planners-proposal` / `planners-bypage`（经本模块） | 分析箱在验证产物中显式物化指标标量，下游经 `ledger import-analysis` 挂载 `verified_analysis`，按最差兜底继承血统上限并递归继承全部 `blind_spots[]` |
 | 独立核查派单与脚手架 | 上游父流程 → 独立核查子代理 | 仅移交 Skill 路径、成品路径、`source-index.json` 路径与 `fact-audit.json` 输出路径；核查员经 `surface` + `audit init` 启动双轨审计 |
 | 交付`门禁（Gate）`与下游入库 | `planners-bypage` / `planners-board` / 人工核稿 → 本模块 | 消费 `fact-audit/2.0.0`（检查 `findings[]` 零阻断项）并以 `fact-check.mjs gate`（或 `runGate`）退出码 `0` 为放行条件；文档指纹全库统一为标准原始字节 SHA-256 |
-| 与审阅底座职责划分 | 本模块 ↔ `planners-review-core` | 本模块负责来源台账、事实核查与交付门禁；`审阅面（Review Surface）`与`网页批注（Artifact Annotation）`归`审阅接缝（Review Seam）` |
+| 与审阅底座职责划分 | 本模块 ↔ `planners-annotate` | 本模块负责来源台账、事实核查与交付门禁；可选网页批注只收集意见，不授予修改权限 |
 
 ## 四、关键工程不变量
 
